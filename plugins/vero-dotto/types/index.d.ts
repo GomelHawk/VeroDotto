@@ -1,7 +1,8 @@
 // What `verodotto.sh convert` prints of one conversion (its meta.json), as the module
 // reads it. Token counts are estimates (README: "How the numbers are estimated").
 // `keep` is the converter's own verdict: `little-text` for a PDF with under 200
-// characters a page (a scan, drawings), `empty` when nothing came out.
+// characters a page (a scan, drawings), `empty` when nothing came out,
+// `too-large-unpacked` for a zip whose members declare over 1 GB (nothing was read).
 export type Meta = {
   source: string
   ext: string
@@ -14,9 +15,13 @@ export type Meta = {
   lost: string[]
   converter: string
   kind: 'full' | 'summary'
-  keep?: 'little-text' | 'empty'
+  keep?: 'little-text' | 'empty' | 'too-large-unpacked'
   pages?: number
   convertedAt: string
+  // the embedded pictures of a kind that can be linked (formats that support it only),
+  // and for a conversion asked to link them, the files it wrote to its images/ folder
+  pictures?: number
+  images?: string[]
 }
 
 // One file of the last prompt, as the band draws it.
@@ -32,7 +37,9 @@ export type BandItem = {
   at: number
   prompt: number
   state: 'converted' | 'sibling' | 'kept' | 'pending' | 'unchanged'
-  reason?: 'small-saving' | 'little-text' | 'doc' | 'preparing' | 'not-ready' | 'failed' | 'empty' | 'too-large'
+  // `org-hooks`: an organization's PreToolUse hooks check Read, and see only the path a
+  // rewritten Read names, so a format Read refuses is not rewritten (rules.ts READ_REFUSED)
+  reason?: 'small-saving' | 'little-text' | 'doc' | 'preparing' | 'not-ready' | 'failed' | 'empty' | 'too-large' | 'too-large-unpacked' | 'org-hooks'
   mdTokens?: number
   origTokens?: number
   saving?: number
@@ -48,7 +55,14 @@ export type BandItem = {
   sizeMb?: number
   limitMb?: number
   isSaved?: boolean
+  // pictures the document holds; `linked`: the conversion read links this many (its
+  // pictures variant), absent for one read without them
+  pictures?: number
+  linked?: number
 }
+
+// A band item before it is shown: what the row's text and Save need, without the stamp.
+export type BandDraft = Omit<BandItem, 'at' | 'prompt'>
 
 // Counts for `/vero-dotto stats`: this session in `view`, all time in `$.store`.
 export type FormatStats = { reads: number; saved: number }
@@ -74,6 +88,8 @@ export type View = {
   lastTurn: BandItem[]
   // the original whose Save waits for Yes or No; '' for none
   confirmingSave: string
+  // what is already there for that Save: the copy, its pictures folder, or both
+  confirmingSaveOf?: 'md' | 'images' | 'both'
   // files the model was told about once this session (Read context, Bash nudge)
   toldAbout: string[]
   session: Stats

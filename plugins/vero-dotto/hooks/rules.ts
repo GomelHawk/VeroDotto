@@ -1,4 +1,4 @@
-import type { BandItem, Meta, Stats } from '../types'
+import type { BandDraft, BandItem, Meta, Stats } from '../types'
 
 // VeroDotto's rules, pure: no `$`, tested by tests/rules.test.ts. What is converted, what
 // is kept, how a saving is judged and shown, where paths hide in a prompt.
@@ -19,7 +19,9 @@ export const extOf = (path: string): string => {
   return dot > 0 ? name.slice(dot).toLowerCase() : ''
 }
 
-export const baseName = (path: string): string => path.split(/[\\/]/).pop() ?? path
+// A file name as it is drawn and toasted: control and format characters, which the engine
+// refuses to draw at all, become `?`. The path itself is never changed.
+export const baseName = (path: string): string => (path.split(/[\\/]/).pop() ?? path).replace(/[\p{Cc}\p{Cf}]/gu, '?')
 
 export function classify(path: string): Classified {
   const ext = extOf(path)
@@ -28,9 +30,125 @@ export function classify(path: string): Classified {
   return 'keep'
 }
 
+// The formats whose embedded pictures can be written beside the markdown and linked.
+export const PICTURE_FORMATS = ['.docx', '.pptx', '.odt', '.odp', '.epub', '.xlsx', '.pdf'] as const
+
+export const hasPictureSupport = (path: string) => (PICTURE_FORMATS as readonly string[]).includes(extOf(path))
+
 // A PDF read with `pages` asks for page images: never redirected.
 export const isPageRead = (path: string, pages: unknown) =>
   extOf(path) === '.pdf' && typeof pages === 'string' && pages.trim() !== ''
+
+// The formats Claude Code's Read refuses as binary in its own input check, which runs
+// before the PreToolUse hooks, the permission decision and `tool.run`: a Read of one of
+// these never reaches a gate, so VeroDotto can only serve it by rewriting the call at
+// `tool.call`. Every other converted format reaches `tool.run` as a Read of the original.
+export const READ_REFUSED = ['.docx', '.xlsx', '.xls', '.pptx', '.odt', '.ods', '.odp', '.epub', '.doc'] as const
+
+// How VeroDotto serves the model's Read of a path: `run` - the engine's gates judge the
+// Read of the original and `tool.run` answers it with the markdown; `call` - rewritten to
+// the markdown at `tool.call` (READ_REFUSED); `none` - not VeroDotto's (another format, or
+// a PDF read by pages).
+export type ReadRoute = 'run' | 'call' | 'none'
+
+export function readRoute(path: string, pages?: unknown): ReadRoute {
+  if (classify(path) === 'keep' || isPageRead(path, pages)) return 'none'
+  return (READ_REFUSED as readonly string[]).includes(extOf(path)) ? 'call' : 'run'
+}
+
+// Whether a settings hooks table (`hooks` of a settings file) has a PreToolUse entry that
+// may run for Read: no matcher, `*`, a list of names that includes Read, or a pattern that
+// matches it. A matcher of letters, digits, `_`, `|`, `,`, spaces and `-` is a list of
+// names, split at `|` or `,` and trimmed, as the engine reads it; anything else is a
+// regular expression. Names and patterns are compared without case, and a doubt (an
+// unparsable pattern, a matcher or an entry of another shape) counts as a match.
+export function hasReadHook(hooks: unknown): boolean {
+  if (typeof hooks !== 'object' || hooks === null) return false
+  const entries = (hooks as Record<string, unknown>).PreToolUse
+  if (entries === undefined) return false
+  if (!Array.isArray(entries)) return true
+  return entries.some(entry => {
+    if (typeof entry !== 'object' || entry === null) return true
+    const { matcher, hooks: run } = entry as { matcher?: unknown; hooks?: unknown }
+    if (Array.isArray(run) && run.length === 0) return false
+    if (matcher === undefined || matcher === null || matcher === '' || matcher === '*') return true
+    if (typeof matcher !== 'string') return true
+    if (/^[a-zA-Z0-9_|, -]+$/.test(matcher)) return matcher.split(/[|,]/).some(name => name.trim().toLowerCase() === 'read')
+    try {
+      return new RegExp(matcher, 'i').test('Read')
+    } catch {
+      return true
+    }
+  })
+}
+
+// --- a Read of a path VeroDotto may have handed over --------------------------------------
+
+// What a Read of a path VeroDotto may have handed over is decided from (`decideHanded()`):
+// `caller` - `rewritten`: the model's Read of a format Read refuses, rewritten to this path
+//   at tool.call; `handover`: VeroDotto's own Read, at tool.run, of the path its call of the
+//   original is handing over; `own`: any other Read of VeroDotto's own - the engine binds
+//   that call by no deny rule and answers yes to any question on it, so it is never asked;
+//   `other`: anyone else - the model reading the path itself, another plugin;
+// `kind` - a conversion's `doc` (doc.md), a `picture` it links, a markdown `copy` beside the
+//   original, or `unknown`: somewhere in docs/, its original not known;
+// `isServed` - a Read of its original was delivered through the gates this conversation;
+// `isRefused` - the last Read of its original was refused (and none delivered since);
+// `original` - the original's verdict now (`unknown` where it is not asked);
+// `hookAsk` - a PreToolUse hook asked about the original in this call;
+// `engine` - the engine's own verdict on the path.
+export type HandedInput = {
+  caller: 'rewritten' | 'handover' | 'own' | 'other'
+  kind: 'doc' | 'picture' | 'copy' | 'unknown'
+  isServed: boolean
+  isRefused: boolean
+  original: 'allow' | 'ask' | 'deny' | 'unknown'
+  hookAsk: boolean
+  engine: 'allow' | 'ask' | 'deny'
+}
+
+// The answer: `engine` - the engine's own verdict stands; `allow`; a question naming the
+// original (`ask-original`) or the path (`ask-unknown`); a refusal naming the original as
+// denied (`deny-original`) or as refused just now (`deny-refused`), or VeroDotto's own Read
+// of something it does not hand over (`deny-own`).
+export type Handed = 'engine' | 'allow' | 'ask-original' | 'ask-unknown' | 'deny-original' | 'deny-refused' | 'deny-own'
+
+// Never looser than the original, and an engine deny on the path always stands. Only
+// VeroDotto's own handover and the model's rewritten Read of an allowed original are
+// allowed outright; a picture once its original's Read was delivered and the original is
+// allowed. A doc.md read directly is read through its original, so it asks.
+export function decideHanded(i: HandedInput): Handed {
+  const ask = (why: 'ask-original' | 'ask-unknown'): Handed => (i.engine === 'deny' ? 'engine' : why)
+  const allow = (): Handed => (i.engine === 'deny' ? 'engine' : 'allow')
+  if (i.caller === 'handover') return allow()
+  if (i.caller === 'own') return 'deny-own'
+  if (i.caller === 'rewritten') {
+    if (i.original === 'deny') return 'deny-original'
+    if (i.original !== 'allow' || i.hookAsk) return ask('ask-original')
+    return i.kind === 'copy' ? 'engine' : allow()
+  }
+  if (i.kind === 'copy') {
+    if (i.original === 'deny') return 'deny-original'
+    return i.original === 'ask' ? ask('ask-original') : 'engine'
+  }
+  if (i.isRefused) return 'deny-refused'
+  if (i.original === 'deny') return 'deny-original'
+  if (i.kind === 'unknown' || !i.isServed) return ask('ask-unknown')
+  return i.kind === 'picture' && i.original === 'allow' ? allow() : ask('ask-original')
+}
+
+// Whether a hook's `updatedInput` asks for anything other than the input it was handed:
+// keys with no value are the same as absent ones.
+export function isOtherInput(updated: unknown, handed: Readonly<Record<string, unknown>>): boolean {
+  if (typeof updated !== 'object' || updated === null || Array.isArray(updated)) return true
+  const a = updated as Record<string, unknown>
+  const keys = new Set([...Object.keys(a), ...Object.keys(handed)])
+  for (const key of keys) {
+    if (key === 'tool' || key === 'tool_use_id') continue
+    if (JSON.stringify(a[key]) !== JSON.stringify(handed[key])) return true
+  }
+  return false
+}
 
 // --- options ---------------------------------------------------------------------------
 
@@ -46,6 +164,7 @@ export type Config = {
   cacheDays: number
   cacheMaxMb: number
   convertTimeoutSec: number
+  images: boolean
 }
 
 export const DEFAULTS: Config = {
@@ -60,6 +179,7 @@ export const DEFAULTS: Config = {
   cacheDays: 10,
   cacheMaxMb: 100,
   convertTimeoutSec: 100,
+  images: true,
 }
 
 // The options as register() receives them, each checked: a value of the wrong kind or out
@@ -82,6 +202,7 @@ export function configOf(options: Readonly<Record<string, unknown>> = {}): Confi
     cacheDays: num('cacheDays', 1, 3650),
     cacheMaxMb: num('cacheMaxMb', 1, 1_000_000),
     convertTimeoutSec: num('convertTimeoutSec', 5, 590),
+    images: bool('images'),
   }
 }
 
@@ -123,12 +244,13 @@ export function formatTokens(n: number): string {
 
 // --- the decision ----------------------------------------------------------------------
 
-export type Decision = { serve: true } | { serve: false; reason: 'small-saving' | 'little-text' | 'empty' }
+export type Decision = { serve: true } | { serve: false; reason: 'small-saving' | 'little-text' | 'empty' | 'too-large-unpacked' }
 
 // Whether the markdown is read in place of the original.
 export function decide(meta: Meta, minSavingPercent: number): Decision {
   if (meta.keep === 'little-text') return { serve: false, reason: 'little-text' }
   if (meta.keep === 'empty') return { serve: false, reason: 'empty' }
+  if (meta.keep === 'too-large-unpacked') return { serve: false, reason: 'too-large-unpacked' }
   // A summary is never "kept": the original is too large to read whole anyway.
   if (meta.kind === 'summary') return { serve: true }
   if (savingPercent(meta.mdTokens, meta.origTokens) < minSavingPercent) return { serve: false, reason: 'small-saving' }
@@ -153,9 +275,14 @@ export function parseConverted(stdout: string): Converted | undefined {
 
 export const mdPathOf = (docDir: string) => `${docDir}/doc.md`
 
+// The pictures a conversion wrote beside its markdown, by the exact paths its links name:
+// only the names the converter generates, never anything else in the folder.
+export const picturePaths = (conv: Converted): string[] =>
+  (conv.meta.images ?? []).filter(name => /^image-\d{3}\.(png|jpg|gif|webp)$/.test(name)).map(name => `${conv.docDir}/images/${name}`)
+
 // --- what the model reads --------------------------------------------------------------
 
-// The system note (prompt.compose): once per session, generated from CONVERTED so it
+// The system note (prompt.submit): once per conversation, generated from CONVERTED so it
 // always matches what is converted. Kept short: it is paid on every request.
 export function systemNote(): string {
   return [
@@ -169,13 +296,20 @@ export function lostText(lost: readonly string[]): string {
   return lost.length === 0 ? 'none detected beyond formatting and layout' : lost.join(', ')
 }
 
+// A file's path as the model reads it, and as a question or a refusal names it: quoted,
+// so a name stays a name; control characters written as escapes (JSON's own), and the
+// format and separator characters JSON leaves raw - a bidi override, a line separator -
+// as `\uXXXX` too, so a name can neither break a line nor reorder what is drawn.
+export const quoted = (path: string) =>
+  JSON.stringify(path).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, ch => `\\u${(ch.codePointAt(0) ?? 0).toString(16).padStart(4, '0')}`)
+
 // What the model reads beside a converted file. Never claims nothing was lost.
 export function convertedContext(original: string, meta: Meta): string {
   const what = meta.kind === 'summary' ? 'summarised as markdown (too large to read whole)' : 'converted to markdown'
   return (
-    `${original} was ${what} by VeroDotto (${meta.converter}); what you read is that markdown, from the VeroDotto cache. ` +
+    `${quoted(original)} was ${what} by VeroDotto (${meta.converter}); what you read is that markdown, from the VeroDotto cache. ` +
     `Lost: ${lostText(meta.lost)}. ` +
-    `The original is at ${original} if you need what was lost.`
+    `The original is at ${quoted(original)} if you need what was lost.`
   )
 }
 
@@ -186,12 +320,33 @@ export function siblingContext(original: string, sibling: string, isStale: boole
     ? ' The original changed since this copy was saved, and VeroDotto could not convert it now. ' +
       'Do not convert the original yourself; say the copy may be out of date.'
     : ''
-  return `This is the hand-kept markdown of ${original} (${sibling}), read by VeroDotto in its place.${stale}`
+  return `This is the markdown copy next to ${quoted(original)} (${quoted(sibling)}), read by VeroDotto in its place.${stale}`
 }
 
-// Beside a fresh conversion read in place of a hand-kept copy whose original changed.
+// Beside a fresh conversion read in place of a markdown copy whose original changed.
 export const staleCopyContext = (copy: string) =>
-  `A hand-kept markdown copy, ${copy}, is older than the original and was not used; the person can update it from the band.`
+  `The markdown copy next to it, ${quoted(copy)}, is older than the original and was not used; the person can update it from the band.`
+
+// The line the person's next prompt carries after they asked for a document's pictures.
+export const picturesContext = (original: string, linked: number) =>
+  `${quoted(original)} now has its pictures linked: Read it again for markdown that links ` +
+  `${linked === 1 ? '1 picture' : `${linked} pictures`} as files where they stand; open a picture with Read only when you need it.`
+
+// What the person's permission dialog and the model's refusals say about a cache path.
+export const askReason = (original: string) => `Read ${quoted(original)} (as markdown, converted by VeroDotto)`
+export const unknownReason = (path: string) => `Read ${quoted(path)}, a document VeroDotto converted; VeroDotto cannot name its original now`
+export const deniedText = (path: string) => `Your permission rules deny reading ${quoted(baseName(path))}; VeroDotto leaves it alone.`
+export const asksText = (path: string) => `Your permission rules ask before Claude reads ${quoted(baseName(path))}; VeroDotto leaves it alone.`
+export const changedInputReason = (original: string) =>
+  `A PreToolUse hook changed the Read of ${quoted(original)}; VeroDotto reads a document only as asked, so it is not read.`
+export const unhookedReason = (original: string) =>
+  `VeroDotto could not put the Read of ${quoted(original)} to your PreToolUse hooks, so it is not read.`
+export const refusedReason = (original: string) =>
+  `Reading ${quoted(original)} was refused; VeroDotto does not hand over its converted text.`
+export const ownReason = (path: string) =>
+  `VeroDotto reads ${quoted(path)} only to hand it over in its original's place, so it is not read.`
+export const untrackedReason = () =>
+  'VeroDotto lost track of the document this Read was for, so it is not read; read the document again.'
 
 export const plainPathContext = (shown: string) => `${shown} is available as markdown through Read (VeroDotto).`
 
@@ -222,6 +377,8 @@ const KEPT_WHY: Record<NonNullable<BandItem['reason']>, string> = {
   'not-ready': 'read as is: converters not set up',
   failed: 'read as is: conversion failed',
   'too-large': 'skipped: too large',
+  'too-large-unpacked': 'skipped: too large when unpacked (over 1 GB)',
+  'org-hooks': 'not converted: your organization checks every Read with its own hooks',
 }
 
 // 0:07, 1:41, 12:03.
@@ -241,7 +398,7 @@ export const formatMb = (mb: number) => (mb >= 100 ? String(Math.round(mb)) : St
 export const tooLargeText = (name: string, sizeMb: number, limitMb: number) =>
   `${name} skipped: ${formatMb(sizeMb)} MB > ${formatMb(limitMb)} MB limit`
 
-function keptText(item: BandItem): string {
+function keptText(item: BandDraft): string {
   if (item.reason === 'too-large') return tooLargeText(item.name, item.sizeMb ?? 0, item.limitMb ?? 0)
   if (item.reason === 'small-saving') {
     return `${item.name} kept as is (saving only ≈ ${item.saving ?? 0}%)`
@@ -258,7 +415,7 @@ function costText(md: number, orig: number): string {
 export const shortLost = (lost: string) => lost.replace(/ \(.*\)$/, '').replace(/ with .*$/, '').replace(/^rows past .*/, 'rows (summary)')
 
 // The band's line for the files of the last prompt, after its dim `VeroDotto` label.
-export function bandLine(items: readonly BandItem[]): string {
+export function bandLine(items: readonly BandDraft[]): string {
   if (items.length === 0) return ''
   const served = items.filter(item => item.state === 'converted')
   const siblings = items.filter(item => item.state === 'sibling')
@@ -273,7 +430,8 @@ export function bandLine(items: readonly BandItem[]): string {
     if (item.state === 'converted') {
       const copy = item.hasStaleCopy ? ` · ${WARN}${item.name}.md older, not used` : ''
       const lost = (item.lost && item.lost.length > 0 ? ` · lost: ${item.lost.map(shortLost).join(', ')}` : '') + copy
-      return `${item.name} → markdown · ${costText(item.mdTokens ?? 0, item.origTokens ?? 0)}${lost}`
+      const linked = item.linked ? ` · ${item.linked === 1 ? '1 picture' : `${item.linked} pictures`} linked` : ''
+      return `${item.name} → markdown · ${costText(item.mdTokens ?? 0, item.origTokens ?? 0)}${linked}${lost}`
     }
     if (item.state === 'sibling') {
       const stale = item.isStale ? ` · ${WARN}original changed since` : ''
@@ -300,10 +458,19 @@ export function bandLine(items: readonly BandItem[]): string {
 // The one file the band's button is for: a single converted file not saved yet - Save
 // markdown next to original, or Update <name>.md where a hand-kept copy is older than the
 // original - also when the model already held it and nothing was sent again.
-export function saveable(items: readonly BandItem[]): BandItem | undefined {
+export function saveable<T extends BandDraft>(items: readonly T[]): T | undefined {
   const [only] = items
   if (items.length !== 1 || !only || only.isSaved) return undefined
   return (only.state === 'converted' || only.state === 'unchanged') && only.docDir ? only : undefined
+}
+
+// The one file the band's + images is for: a single converted file with pictures,
+// read without them, while the images option is off.
+export function withPictures<T extends BandDraft>(items: readonly T[], isOptionOn: boolean): T | undefined {
+  const [only] = items
+  if (isOptionOn || items.length !== 1 || !only) return undefined
+  const isOffered = only.state === 'converted' && only.docDir && hasPictureSupport(only.path) && (only.pictures ?? 0) > 0
+  return isOffered && only.linked === undefined ? only : undefined
 }
 
 // --- stats -----------------------------------------------------------------------------
@@ -432,20 +599,60 @@ export function resolvePath(root: string, home: string, path: string): string {
     parts.push(part)
   }
   const resolved = lead + parts.join(sep)
-  const drive = /^([A-Za-z]):\\(.*)$/.exec(resolved)
-  if (drive !== null && root.startsWith('/')) return `/mnt/${drive[1].toLowerCase()}/${drive[2].split('\\').join('/')}`
+  const [, letter, rest] = /^([A-Za-z]):\\(.*)$/.exec(resolved) ?? []
+  if (letter !== undefined && rest !== undefined && root.startsWith('/')) return `/mnt/${letter.toLowerCase()}/${rest.split('\\').join('/')}`
   return resolved
 }
 
 // --- safety ----------------------------------------------------------------------------
 
+// Records kept by key in insertion order: a key set again moves to the end, and past
+// `max` the oldest go first.
+export function remember<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  map.delete(key)
+  map.set(key, value)
+  for (const oldest of map.keys()) {
+    if (map.size <= max) break
+    map.delete(oldest)
+  }
+}
+
+// One spelling for comparing paths: forward slashes, no trailing one, a lower-case drive.
+export const normPath = (path: string) =>
+  path.replace(/\\/g, '/').replace(/(.)\/+$/, '$1').replace(/^([A-Z]):/, (_, d: string) => `${d.toLowerCase()}:`)
+
+// Whether a path lies in a folder (or is it), compared without regard to case: on macOS
+// and Windows another spelling of the same folder is the same folder, and this test only
+// ever makes VeroDotto ask more.
+export const isWithin = (path: string, dir: string) => {
+  const p = normPath(path).toLowerCase()
+  const d = normPath(dir).toLowerCase()
+  return p === d || p.startsWith(`${d}/`)
+}
+
+// Where VeroDotto's docs/ folder is when the script cannot say: under a folder named
+// verodotto, as the default and XDG locations are.
+export const isDefaultDocs = (path: string) => /(^|\/)verodotto\/docs(\/|$)/i.test(normPath(path))
+
+// The folder a glob pattern starts in: its part before the first wildcard, cut at a slash.
+export function globRoot(pattern: string): string {
+  const at = pattern.search(/[*?[{]/)
+  if (at < 0) return pattern
+  const head = pattern.slice(0, at)
+  return head.slice(0, Math.max(head.lastIndexOf('/'), head.lastIndexOf('\\'), 0)) || head
+}
+
+// The first line of the `ready` marker setup writes into a cache directory.
+const READY_MARKER = /^\{"expect":"[0-9a-f]{16}","uv":"/
+
 // Purge deletes only a cache directory VeroDotto made: an absolute path named verodotto,
-// never `/`, a home folder or what an empty variable would leave. (verodotto.sh also
-// accepts a VERODOTTO_DIR holding its marker; the module asks the script.)
-export function isCacheDir(path: string, home: string): boolean {
+// or one whose `ready` file (its text: `ready`) is VeroDotto's own marker - never `/`, a home
+// folder or what an empty variable would leave. verodotto.sh holds the same rule and
+// also resolves the path and refuses a symbolic link.
+export function isCacheDir(path: string, home: string, ready = ''): boolean {
   const clean = path.replace(/[\\/]+$/, '')
   if (!isAbsolute(clean) || clean === '' || clean === home.replace(/[\\/]+$/, '')) return false
-  return /[\\/]verodotto$/.test(clean)
+  return /[\\/]verodotto$/.test(clean) || READY_MARKER.test(ready)
 }
 
 // A markdown fence one backtick longer than any run inside the text.

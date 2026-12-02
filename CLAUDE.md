@@ -80,11 +80,27 @@ VeroDotto/                                  the plugin's repository (no catalog:
 
 **`verodotto.sh`** is the one shell entry point and the only place that knows the cache
 layout; the module asks it (`where`), never recomputes. Cache:
-`${VERODOTTO_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/verodotto}` - `bin/uv` (absent when a
+`${VERODOTTO_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/verodotto}`, where a `VERODOTTO_DIR` or
+`XDG_CACHE_HOME` that is relative, holds `.`/`..`, or lies inside the project the script
+runs in (its working directory, or the repository holding it - the nearest folder upwards
+with a `.git` entry, `work_tree()`, found without running git - all resolved with
+`pwd -P`) is passed over with a line on stderr (`is_usable_cache()`): a repository's
+settings must not point the cache at files it ships. An unset or empty `HOME` ends the
+script with a message and exit 1, never an empty cache name. Inside: `bin/uv` (absent when a
 system uv ≥ 0.5 is used), `python/` and `uv-cache/` (uv's own, private), `ready` (setup
 marker, one-line JSON), `setup.lock/` (only while setting up; stale after 15 min),
-`docs/<key>/{doc.md,meta.json}`, `index.tsv` (key, last used, reads, tokens saved),
-`memo.tsv` (path+size+mtime → sha, so an unchanged file is not re-hashed).
+`docs/<key>/{doc.md,meta.json,source.sha}` (plus `images/image-001.png` … for a conversion with
+its pictures; `source.sha` the checksum of the file it was made from, added to a cached
+conversion that lacks it when it is asked for again), `docs/.lock-<key>/` (only while a finished conversion is moved in: two
+conversions of one file at once take turns, and the second keeps the first's folder),
+`index.tsv` (key, last used, reads, tokens saved; `index.tsv` and `saves.tsv` are read,
+changed and renamed under `tsv.lock/`, so parallel runs lose no row), `save-<hash>.lock/`
+(only while a copy is saved: one per real folder and copy name),
+`memo.tsv` (path+size+mtime → sha, so an unchanged file is not re-hashed). A path holding a
+line break or a tab is never written to a `.tsv` (`is_row_safe()`): such a file is hashed
+every time, and a copy at such a path is not saved. `DIR` has one spelling: on Git Bash it
+is turned into `cygpath -u`'s, so a `VERODOTTO_DIR` or `XDG_CACHE_HOME` in Windows spelling
+compares like every path the script takes in.
 Every uv call goes through `run_uv()`: private `UV_CACHE_DIR` and `UV_PYTHON_INSTALL_DIR`,
 `UV_PYTHON_PREFERENCE=only-managed`, `UV_NO_CONFIG=1`, `UV_PYTHON_INSTALL_BIN=0` (no link
 in `~/.local/bin`), `UV_PYTHON_INSTALL_REGISTRY=0` (no Windows registry entry), and
@@ -118,8 +134,9 @@ trap removes the lock, and a lock left by a hard kill names a pid that is gone, 
 written last, so a half setup is never ready; uv's cache keeps finished downloads, and a
 rerun took 26 s instead of ~100 s (measured).
 
-**Conversion** (`convert FILE`): key = sha256(file sha | convert.py's own hash | the three
-size options), so a converter change or another option converts again. Output line 1 is
+**Conversion** (`convert FILE [--images]`): key = sha256(file sha | convert.py's own hash |
+the three size options, plus `|images` for the variant with pictures), so a converter
+change or another option converts again, and the two variants never share a folder. Output line 1 is
 `<folder>TAB cached|new`, then `meta.json`. `convert.py` is a **lean stack** by the
 owner's decision (~240 MB with uv and Python, against ~600 MB with markitdown + pandoc +
 pandas): mammoth + markdownify for docx, python-pptx, openpyxl / xlrd / odfpy for sheets
@@ -128,18 +145,47 @@ striprtf, pdfplumber for PDF (kept for its table detection, +10 MB: tables becom
 tables in reading order), markdownify for html and epub (spine order), olefile for msg,
 Python `email` for eml. It counts what markdown loses (images, charts, embedded objects,
 formulas, attachments, summary rows), estimates tokens, and flags `keep: little-text` (PDF
-under 200 chars a page) or `empty`. A watchdog thread ends it past `--timeout`.
+under 200 chars a page, picture links not counted), `empty`, or `too-large-unpacked`: a
+zip-based document (docx, xlsx, pptx, odt/ods/odp, epub) whose central directory declares
+over `MAX_UNPACKED_BYTES` (1 GB) in all is not converted - nothing is read from its members,
+the band says `skipped: too large when unpacked`. A file that is no zip converts (or fails)
+as always. A watchdog thread ends it past `--timeout`.
+
+**Pictures** (`--images`, `Pictures` in convert.py): the script passes convert.py the
+*final* folder's `images` path (the links name it; the conversion is written in
+`docs/.tmp-*` and moved). Each picture's kind is sniffed from its first bytes - png, jpg,
+gif, webp; anything else is left out - and written once (same bytes, one file) as
+`image-NNN.<kind>`, a name the converter makes, never one from the document. Caps: 200
+pictures, 10 MB each (a zip's declared size checked first, members read in 64 KB chunks),
+50 MB a document; once the count or the total is reached (by the declared size where
+there is one), further pictures are left out without being read. Each place in the text gets a random token, turned into
+`![alt](<path>)` at the end (alt: control characters → spaces, `[ ]` → `( )`, at most 200
+characters); what was left out is one `lost` entry and one sentence at the end of the
+markdown, and the zip's `N images` count is dropped. Per format: docx in place (mammoth,
+`external_file_access=False`: a linked picture is never opened), pptx per slide, odt in
+place (pictures the walk does not reach, in a table say, in a `## Pictures` list at the
+end), odp per slide without its notes, epub in place (`src` resolved inside the zip only;
+remote, `data:` and `..` past the root stay out), xlsx a `## Pictures` list from
+`xl/media`, pdf per page, `DCTDecode` streams only (JPEG as stored; others would need
+decoding). html, eml, msg, rtf, xls, ods: none. Without `--images` the markdown is
+exactly as before and `meta.pictures` only counts the pictures that could be linked; with
+it, `meta.images` lists the files. The counting runs without `--images` too, so every
+place that touches pictures catches its own failure (`Pictures.failed()`): it costs
+that picture - left out, with pictures linked - never the conversion. Nothing is
+fetched from the network.
 
 **Decisions** (`rules.ts`): `classify()` → convert / keep / doc; `decide()` → serve, or
 keep for `little-text`, `empty`, or a saving under `minSavingPercent` (a summary is always
 served). Estimates: characters ÷ 4, ÷ 3 when over 30% of letters are non-Latin; original =
 PDF pages × 1,600 + text, Office/ODF raw XML text (a floor), HTML/RTF/eml raw text.
 
-**Flows** (all in `register.tsx`, every gating hook with a `.catch` that falls back to
-`next(e)`, so failure is never worse than no plugin):
+**Flows** (all in `register.tsx`, every hook but the three lifecycle hooks with a
+`.catch` that falls back to `next(e)`, so failure is never worse than no plugin; the
+read path's refuse or ask instead, below, and the command's answers `TOAST.error`):
 
-- **Siblings**: `siblingOf()` asks `verodotto.sh sibling` first - a copy VeroDotto saved
-  is in `saves.tsv` with its original's checksum then, so fresh/stale is by content; a
+- **Siblings**: a `<path>.md` that is a symbolic link is no sibling (`isLink`). `siblingOf()` asks `verodotto.sh sibling` first - a copy VeroDotto saved
+  is in `saves.tsv` with the checksum of the original its conversion was made from, so
+  fresh/stale is by content; a
   copy written by hand is `unknown` and file dates decide. A fresh copy is read. A stale
   one is passed over: the original is converted and that conversion is read in the same
   request (`staleCopy` on the outcome, `hasStaleCopy` on the band item, the context names
@@ -148,18 +194,215 @@ PDF pages × 1,600 + text, Office/ODF raw XML text (a floor), HTML/RTF/eml raw t
   stale copy read, with a context that tells the model not to convert by hand. Decided
   with the owner: the earlier "Update from original" button came after the model had
   already read the old copy, which made it useless for that request.
-- `outcomeOf()` order: classify → sibling `<path>.md` wins → over `maxFileMb` (stat) →
-  kept as `too-large`, one toast per file per session (`skipNotified`) → not ready → as is
-  → convert → decide.
-- `prompt.mention` → `outcomeOf()`: sibling `<path>.md` wins; not ready → as is; convert →
-  decide → `next({ ...e, path: doc.md })` + context naming the original and the losses.
-  Band item recorded; stats counted.
-- `tool.call {Read}` → the same, except a PDF read by `pages`; offset/limit carry over.
-  Before redirecting it asks `$.tool.check` for the **original**: a deny stands (no
-  redirect); otherwise the verdict is remembered in `redirects`, and the `tool.check
-  {Read}` hook answers the cache path with it - so the redirect asks exactly when a Read of
-  the original would have. Context once per file per session (`view.toldAbout`). A band
-  row too, unless `bandForReads` is off.
+- **The original is judged first, on every route.** On the model's Read the engine's own
+  gates do it (see the two routes below); elsewhere `outcomeOf()` asks `$.tool.check` for
+  a Read of the original (or takes the verdict its caller has) and passes a denied one on
+  untouched: nothing converted, no copy next to it read in its place, no row, no count. `/vero-dotto show` and `save`, and the row's
+  Save, act only for an original that is `allow`ed; a denied one gets `deniedText()`, one
+  that would ask `asksText()`. `convertOutcome()` records nothing: it returns the
+  conversion with where its `doc.md` and exactly its picture paths (`picturePaths()`,
+  generated names only) really are (`mdReal`, `pictureReals`), each only after
+  `servable()` finds a regular file, no link, whose real path is exactly the real `docs/`
+  folder plus its name there (`docsOf()`: `where` asked once, `docs/` resolved); a
+  `doc.md` that fails is not served (`kept`, `failed`), a picture that fails is left out.
+  **`recordServed()` is the one place a conversion is recorded**, in the module-level
+  `redirects` (keyed by where each file really is, with the original and its kind `doc` or
+  `picture`), and only where a Read of the original was really delivered through the
+  gates: the `call` route's rewritten call came back with no deny and no error, the `run`
+  route's own nested Read succeeded, a mention's `next` came back with no deny. A
+  conversion made earlier - a path written in the prompt (`pending`), `show`, `images` -
+  records nothing until the Read that uses it has passed. `siblingOf()` records a markdown
+  copy (`copy`, by its own spelling and its real path): a copy is judged by its original's
+  verdict and then the engine's, never looser than the engine. A Read of the original
+  that comes back refused - a deny, an error, a question nobody answered, on the `call`
+  route after the rewrite or on the `run` route before `tool.run` - marks it refused
+  (`markRefused()`): the conversion made for it and every one recorded for it go into
+  `refused`, and each is denied (`refusedReason()`) until a Read of the original is
+  delivered again, which lifts the mark. Both maps hold at most `MAX_REDIRECTS`, oldest out
+  first (`remember()`), emptied at `session.end`.
+- **Pictures**: `convertOutcome()` converts with `--images` when the format has them and the
+  `images` option is on (the default) or the person asked for this file (`withImages`), so
+  by default a picture format's conversion is the `|images` cache variant; formats without
+  pictures convert as always. The row's **+ images** (`withPictures()`: one converted file, `pictures > 0`, a format
+  that has them, the option off) and `/vero-dotto images <file>` share `addPictures()`:
+  paused → refused; a press while its conversion runs (`picturing`) → ignored; verdict
+  (deny refuses); then `withImages` and the one path every read takes (`outcomeOf()`),
+  so the size limit, readiness and a markdown copy next to it (Claude reads the copy;
+  no pictures are added) each refuse in one line; then the row item replaced (`linked`,
+  `· N pictures linked`), `toldAbout` dropped, and `imageNotes` queues
+  `picturesContext()` for the person's next prompt (`prompt.submit`; never `asUser`,
+  never a prompt of its own).
+  **Save** copies the conversion the row holds (`docDir`; `/vero-dotto save` converts
+  with `--images` where a read would) to `<original>.md`, and its pictures - regular files
+  named `image-NNN.<kind>` in its `images/`, never a link - into `<original>.images/`
+  beside it. Whoever can write in the original's folder can swap any name in it while Save
+  runs, so `verodotto.sh save` writes nothing by a path. It takes the conversion folder and
+  the copy's path only in full (an empty or relative one is refused), enters the copy's
+  folder once in its own process (`cd -P`, `CDPATH` unset) and from then on uses single
+  names relative to that real folder; a real folder whose path holds a line break or tab
+  answers `refused: name`. One save of a copy at a time: `lock_take()` makes
+  `save-<hash>.lock/` in the cache (the hash of the real folder and the copy's name, the
+  save's pid inside; one whose pid is gone is taken over, `lock_is_fresh()`), and a second
+  save of it meanwhile answers `busy` - `save()` says `another save of it is still
+  running`. There the original must be a regular file, no link, whose checksum is the
+  conversion's `source.sha` (hashed every time, no memo). `orig_sha()` opens it once, in a
+  child: `exec 4<`, then `[ -f /dev/fd/4 ]`, and the descriptor's device and inode
+  (`node_of -L /dev/fd/4`) must be those of the name itself (`node_of`, no `-L`) - so a link
+  swapped in at any moment is refused, never hashed - and only then the descriptor is
+  hashed into `sha.<pid>` in the save's lock folder. A watcher kills that child after
+  `HASH_STEPS` (30 s), when the save is stopped, or - the save killed outright - on its
+  own, so a FIFO swapped in answers instead of hanging. One that is gone, a link, a FIFO
+  or a device answers `refused: original`, other bytes or a conversion with no
+  `source.sha` `stale`, and `save()` converts again once and saves that one (a second
+  `stale` is a failure). What exists is decided under the lock (`save_state()`), and
+  decided again right before the first write. Each file is created under a fresh temporary name (`save_tmpname()`: `.vd-save.` and 12 random hex
+  digits from `/dev/urandom`, `$RANDOM` without it), exclusively - `set -o noclobber` +
+  `exec 3>`, after `open_tmp()` passes over any name that exists, because noclobber opens
+  an existing FIFO, device or link to one without O_EXCL; the name is held (`SAVE_TMP`)
+  from before the open - written through that descriptor (`cat`, `relink()`) with the
+  caller's umask (no chmod by name), and renamed onto its name by `place()`: GNU `mv -T`
+  (Linux, Git Bash) or BSD `mv -h` (macOS), since a plain `mv` moves into the folder a link
+  at the name points to. A folder at the name is looked for right before each rename, and
+  after it `placed()` checks the name is a regular file, no link, with the device and inode
+  the descriptor had: anything else - a temporary name swapped for a link or another file,
+  a folder planted at the name in between (BSD `mv -h` then moves the temporary file into
+  it, where it stays: the save never reaches below the folder) - answers `failed`, and no
+  row is written. Pictures first, by a child process (`save_pictures()`) the save waits
+  for: `<original>.images` is made only after the original is checked (a caller's umask
+  that masks any of the owner's bits answers `refused: umask`, only when that folder is to
+  be made), entered the same way and taken only when `pwd -P` is the copy's folder's real
+  path plus its name (both taken by `capture()`, which keeps a trailing line break); the
+  copy last. A copy's name that is a link, a FIFO or a folder refuses before anything is
+  written, a hard link is replaced; a `.images` that is a link
+  or no folder refuses, a folder at a picture's name refuses, a link there is replaced.
+  Nothing else in either folder is written, moved or deleted. A save that fails after some
+  pictures were placed answers `failed` and keeps them; pictures of an earlier save beyond
+  the new set are left as they are, as is everything else. INT, TERM and HUP only set
+  `STOPPED`; the save ends at its next step - after the command running then (one
+  picture's `cat`, `relink()`'s `awk`) - with `failed`: the child is sent TERM and waited
+  for, and each process removes the temporary name it holds from the folder it was made in
+  (`drop_tmp()`, `save_exit()` also gives the lock back). Once the copy is in place the
+  answer is `saved` whatever arrives. The child checks before each picture that the save
+  still runs (`kill -0 $$`), so a save killed outright (SIGKILL) leaves its child to finish
+  at most the picture it is writing. Such a save can leave one regular file per folder,
+  which a later save removes (`sweep_tmp()`: regular files of this user, no link, exactly
+  the generated pattern, older than `SWEEP_MIN` 10 minutes, no recursion), and its lock,
+  which the next save of that copy takes over (one killed between its `mkdir` and the
+  pid's write leaves a lock without a pid: `lock_take()` waits 1 s for one, then takes
+  it over).
+  INT, TERM and HUP are caught from the script's first line for `save`. When the script
+  says nothing (killed, timed out) `save()` says `stopped before it finished`.
+  Every link to a copied picture (`](<prefix>/name)` or `](<<prefix>/name>)`, the prefix
+  spelt as convert wrote it, `native_path`) is rewritten by literal matching in awk
+  (`relink()`: each line split once at every `](` and each part looked at once, so a line
+  costs time in proportion to its length; a prefix holding `](` itself spans that many more
+  parts) to `](<<original name>.images/name>)`: a saved copy never points into the
+  cache, which is pruned. It answers `saved N`. What exists answers `exists md`,
+  `exists images` or `exists both` before anything is written, and the band's question and
+  `/vero-dotto save`'s answer name just that. The band's Yes passes what it asked about
+  (`--force md|images|both`, `confirmingSaveOf`); more found there by then answers
+  `exists` again and the band asks again; `/vero-dotto save <file> --force` is plain
+  `--force`, everything (`saveCommand()` takes the path as typed and takes off only a
+  `--force` before or after it). Overwriting replaces the pictures of the same names and never
+  deletes anything in the folder. A conversion folder whose key holds `/` or starts with
+  `.` is no conversion. `saves.tsv` records the checksum the saved conversion was made
+  from. An original whose name holds `<`, `>`, `\`, `&`, `#`, `?`, `%` (a renderer reads
+  them as a URL's escape, query or fragment), a space at either end, bytes that are no
+  UTF-8 (`iconv` must give the name back unchanged - musl's and BusyBox's drop invalid
+  bytes and succeed; without iconv, any byte outside printable ASCII) or a character not shown as
+  its bytes are (`has_hidden()`, matched as bytes under `LC_ALL=C` in text already valid
+  UTF-8, where each character has one spelling: controls U+0000-U+001F, U+007F,
+  U+0080-U+009F; U+061C; U+200B-U+200F; U+2028-U+202E; U+2060-U+2064; U+2066-U+2069;
+  U+FEFF; tags U+E0000-U+E007F) answers
+  `refused: name`, and `save()` saves the plain conversion instead; a copy's path with a
+  line break or tab answers `refused: name` for the plain one too. `save()` runs with the
+  conversion's timeout, not the quick one. The saved pictures are ordinary files of the
+  project: a Read rule written for the original does not cover `<original>.images/`.
+- `outcomeOf()` order: classify → the original's verdict (deny → as is) → sibling
+  `<path>.md` wins → over `maxFileMb` (stat) → kept as `too-large`, one toast per file per
+  session (`skipNotified`) → not ready → as is → convert → decide.
+- `prompt.mention` → `outcomeOf()`: denied → passed on untouched (the engine raises no
+  mention for a path a deny rule covers, so this only backs it up); sibling `<path>.md`
+  wins; not ready → as is; convert → decide → `next({ ...e, path: doc.md })` + context
+  naming the original and the losses; `recordServed()` once `next` came back with no
+  deny. Band item recorded; stats counted. A mention is
+  judged by the deny rules only, where it lands, and never asks, so an original that
+  would ask is rewritten like one that is allowed: no question is skipped.
+- **The model's Read: two routes** (`readRoute()`). Claude Code's Read refuses a binary
+  extension in its own input check (`validateInput`), which runs before the PreToolUse
+  hooks, `tool.check` and `tool.run`; `READ_REFUSED` lists the converted formats it refuses
+  (docx xlsx xls pptx odt ods odp epub, and doc). Each call is tracked by its `tool_use_id`
+  (the same at every event of one call) in `serving` (`Serving`: route, original, outcome,
+  the rewritten path, a PreToolUse question), at most `MAX_SERVING`, taken out in the
+  `tool.call` hook's `finally`, emptied at `session.end`.
+  - **`run`** - pdf (not by `pages`), rtf, html, htm, eml, msg. `tool.call` passes the call
+    on unchanged, so every gate judges the Read of the original: deny rules (in Read's input
+    check), PreToolUse hooks, other plugins, the mode, the dialog naming the original. Only
+    once it is allowed, `tool.run {Read}` makes the outcome (`readOutcome(…, 'allow')`: the
+    prompt's `pending` job, else `outcomeOf()`) and, for `served`/`sibling`, answers with
+    `{ result }` of VeroDotto's own `$.tool.call({ tool: 'Read', file_path: doc.md | copy,
+    offset, limit, allow_large })` - Read's own numbering, caps and "unchanged" - and
+    `recordServed()`. That Read is bound by no rule (see the gotcha), so before it the
+    hook asks `rulesDeny()` - a `$.tool.check` query of the path about to be read, which
+    the `tool.check` hook passes straight beneath it (`probing`: VeroDotto's own query, no
+    `tool_use_id`), so the answer is the engine's own with the person's deny rules - and
+    checks a `doc.md` with `servable()` again. A deny there, a failed check, the nested
+    Read's deny or error, a kept outcome or a failure → `next(e)`, the plain Read of the
+    original. The `tool.call` hook reports after `next` from `serving`
+    (`reportRead()`: band, counts, context once per file). A denied or unanswered call
+    never reaches `tool.run`, so nothing is converted for it; the `tool.call` hook then
+    marks the original refused, with what a prompt converted ahead for it
+    (`readOutcome(…, 'deny')`).
+  - **`call`** - the `READ_REFUSED` formats. The `tool.call` hook asks `$.tool.check` for
+    the original (a deny stands, nothing converted, the original marked refused), skips
+    the rewrite where the organization's PreToolUse hooks may run for Read
+    (`isOrgGated()`, the one gate for this and for `prompt.submit`: `hasOrgReadHook()`
+    reads `$.settings.read({ source: 'policy' })` and `hasReadHook()` parses its matchers
+    as the engine does - a matcher of `[a-zA-Z0-9_|, -]` only is a list of names split at
+    `|` or `,` and trimmed, anything else a regular expression, compared without case, a
+    doubt counting as a match; a refused read counts as such a hook; kept as `org-hooks`,
+    the row says why), else converts (`readOutcome()`) and rewrites `file_path` to `doc.md`
+    (or the copy), tracking the call in `serving` (with `handed` and its real path) and its
+    id in `rewriting`. After `next`: a deny or an error → `markRefused()`, else
+    `recordServed()`. `classic.PreToolUse {Read}` hands the hooks beneath it the ORIGINAL
+    (`next({ ...e, file_path: original })`): their deny refuses with their reason; their
+    `ask` is recorded (`hookAsk`); the `updatedInput` the re-pointing produces is dropped,
+    a different one (`isOtherInput()`) is a deny (`changedInputReason()`); its `.catch`
+    denies (`unhookedReason()`). A call in `rewriting` whose `serving` entry is gone (a
+    `/clear` mid-call, or past `MAX_SERVING` in flight) is denied there
+    (`untrackedReason()`), never passed on by its cache path; `rewriting` is not capped and
+    not emptied by `/clear` - each id leaves in its own call's `finally`. VeroDotto's own
+    nested Read on the `run` route has an id of its own, never in `rewriting`.
+- **`tool.check {Read}`** (every Read's decision): `judgeRead()` gathers the facts -
+  who reads (`rewritten`: the `call` route's call, matched by its `serving` entry and the
+  handed path or its real path; `handover`: VeroDotto's own nested Read,
+  `next.origin.plugin === PLUGIN` with a `tool_use_id`, of exactly what an in-flight `run`
+  route call hands over, a `doc.md` only while still `servable()`; `own`: any other Read
+  of VeroDotto's own; `other`: anyone else),
+  what the path is (`doc`, `picture`, `copy`, or `unknown` - anything else in `docs/`,
+  `isInDocs()`: either spelling, compared without case, the default location's pattern
+  `isDefaultDocs()` where the folder is unknown), whether it is recorded as served or
+  marked refused, the original's verdict now (asked only where it can matter), the hook's
+  question, the engine's verdict on the path - and rules.ts `decideHanded()` decides,
+  pure, with a complete table test. In short: an engine deny always stands; `handover` →
+  allow; `own` → deny (`ownReason()`), never an ask, as the engine answers yes to a question
+  on that call; `rewritten` → the original's deny, its question or a hook's question asks naming
+  it, else allow (a copy: the engine decides); `other` → a copy follows its original then
+  the engine; a refused original's files → deny; anything not recorded as served → ask
+  (`unknownReason()`); a denied original → deny; a served picture of an allowed original
+  → allow; a served `doc.md` (read through its original) or a picture of an original that
+  asks → ask naming the original. A path outside `docs/` that is no copy goes to the
+  engine. Its `.catch` asks for a path in `docs/`. A stopped copy keeps the guard from
+  memory only (no `where` call, no verdicts): recorded and refused paths and `docs/` ask
+  or deny, copies go to the engine.
+- **`tool.check` for Grep, Glob, Edit, Write, NotebookEdit** (by name, whatever the build
+  has; this one has no Grep or Glob tool): a call reaching `docs/` (`docsTarget()`: Grep
+  from a folder in it or holding it, a path or absolute pattern of Glob in it, an edit or
+  write of a file in it) → ask, an engine deny standing. Bash is the engine's own
+  permission; VeroDotto does not judge commands.
+- Reasons and refusals (`askReason()`, `unknownReason()`, `deniedText()`, `asksText()`,
+  `changedInputReason()`, `unhookedReason()`, `ownReason()` in rules.ts) name a file through `quoted()`:
+  JSON quoting, with format and line-separator characters as `\uXXXX`.
 - **The band's lifetime**: each item is stamped with `$.clock.now()` and the prompt it
   appeared at (`view.prompts`). `turn.complete` (main agent) sets `view.isBandStale`; the
   next prompt's first event - a mention, the submit, or a band-drawing Read - counts the
@@ -167,11 +410,21 @@ PDF pages × 1,600 + text, Office/ODF raw XML text (a floor), HTML/RTF/eml raw t
   nor younger than `bandSeconds` (`freshBand()`); × drops them all. Never done at submit
   unconditionally: see the event-order gotcha.
 - `prompt.submit` → `freshBand()`; `findPaths()` on the text (fenced code and `@`
-  mentions left out), resolved against the session root, existing and convertible, at
-  most 10: one context line each, never the content, and a background conversion kept in
-  `pending` for the Read that follows. Also carries the system note's fallback (below).
-- `prompt.compose` → the system note (`systemNote()`, generated from `CONVERTED`) as the
-  last `session` section, while ready and not stopped or paused.
+  mentions left out), resolved against the session root, existing, convertible and not
+  denied to Read (`$.tool.check`), at most 10 (a `call`-route format is skipped where the
+  organization's hooks check Read, `isOrgGated()`): one context line each, never the
+  content, kept in `written` so its Read draws a row; a background conversion kept in
+  `pending` (module-level) for the Read that follows only when the verdict is `allow`.
+  An original that asks is converted at its Read: on the `run` route at `tool.run`, after
+  the answer; on the `call` route (the eight `READ_REFUSED` formats) at `tool.call`, before
+  the person answers, and served only after. Such a conversion
+  records nothing; the Read takes it through `readOutcome()`, the one place `pending` is
+  taken from, which marks it refused instead when the original is denied. Also carries the system note (`systemNote()`,
+  generated from `CONVERTED`) as context on the first prompt of each conversation that
+  finds the converters ready, not stopped or paused (`isNoteSent`). The note and the
+  queued pictures lines ride only the person's own prompt (`e.origin.kind` composer,
+  bridge or sdk, `OWN_ORIGINS`, and not `isMeta`); they are taken out before `next` and
+  put back when the prompt fails or is dropped, so no two prompts carry them.
 - `tool.call {Bash}` → runs unchanged; afterwards, for a parser command (`unzip`,
   `python`, `pandoc`, `pdftotext`, …) naming an existing document, one note per file per
   session.
@@ -184,10 +437,16 @@ PDF pages × 1,600 + text, Office/ODF raw XML text (a floor), HTML/RTF/eml raw t
   file; labelled Update <name>.md when a stale copy was passed over), Yes / No, ×. `⚠` is always
   followed by two spaces (`WARN`): terminals draw it over the next cell;
   `next(e)` with nothing to show; steps aside for a survey.
-- `command.run` → status, `on`, `off`, `stats`, `show`, `save`, `setup`, `clean`, `purge`.
+- `command.run` → status, `on`, `off`, `stats`, `show`, `save`, `images`, `setup`, `clean`, `purge`.
+  `show`, `save`, `images`, `setup`, `clean` and `purge` act only for the person's own
+  command (`e.origin.kind` in `OWN_ORIGINS`, `PERSON_ONLY`); `show`'s answer is
+  `isTextDisplayOnly` (in no request) and names no cache path.
   `off` sets `view.isPaused`: every hook passes through as when stopped (`isIdle()`), the
   band shows a paused row with **Resume**; `session.end` (and `/clear`) turns it back on.
-- `session.end` (also `/clear`) → band, `toldAbout` and session stats emptied.
+- `session.end` (also `/clear`) → band, `toldAbout` and session stats emptied;
+  `isNoteSent` cleared, so the new conversation's first prompt carries the note;
+  `withImages`, `imageNotes`, `redirects`, `refused`, `serving`, `pending` and `written`
+  emptied (`rewriting` is not: each call takes its own id out).
 
 **Source check** (`hooks/source-check.ts`, the canonical copy is
 `VeroPlugins/shared/hooks/source-check.ts`; never edit it here). `checkSource()` runs first
@@ -199,14 +458,17 @@ marketplace off the root's `plugins/cache/<marketplace>/...` segment - `home` fo
 (`$.env.get`, the test seam; only a dev copy consults it, so no installed copy can opt
 out). A `home` copy then reads `$.settings.read({ source })` for `user`, `project` and
 `local` and `legacyCopies()` finds an older copy of `vero-dotto` still enabled from another
-marketplace (`view.legacy`). Stopped = `foreign` or a legacy copy: every hook's first line
+marketplace (`view.legacy`), counted only when its install folder exists
+(`$.fs.exists(cacheDirOf())`, a failed check counting as absent), so a settings line alone
+never stops the plugin. Stopped = `foreign` or a legacy copy: every hook's first line
 is `next(e)` (no status call, no setup, no conversion, no note, no prune, nothing written
 to the cache); `session.start` registers the command and shows one toast; `/vero-dotto`
 answers `stoppedMarkdown()` / `legacyMarkdown()` whatever the subcommand; the band draws
-the stopped row every session, with no × - `stoppedBand()` and four buttons
-(`vd-move:1..4`, `MOVE_LABELS`) that fill `moveSteps()` into the prompt box with
-`$.prompt.fill` (`replace`), or `legacyBand()` and two buttons (`vd-move:remove-1..2`,
-`removeSteps()`); a draft in the box is asked about first (`view.confirmingFill`,
+the stopped row every session, with no × - `stoppedBand()` and a button per command
+(`vd-move:1..4`, `MOVE_LABELS`) that fills `moveSteps()` into the prompt box with
+`$.prompt.fill` (`replace`), or `legacyBand()` and one per command (`vd-move:remove-1..2`,
+`removeSteps()`); the old marketplace's removal is offered only for one named `vero…`
+(`isVeroMarketplace()`), as any other may hold plugins the person uses; a draft in the box is asked about first (`view.confirmingFill`,
 `REPLACE_QUESTION`, `vd-move:replace` / `vd-move:cancel`); a refused fill toasts
 `fillRefusedToast()`. Nothing runs by itself. The next `turn.start` after the move
 resumes normal work, preparing as a session start would.
@@ -224,12 +486,20 @@ resumes normal work, preparing as a session start would.
   Module-level `let` state is fine.
 - **`prompt.compose` does not reach a user-installed plugin where an organization manages
   Claude Code** (`validate` says so; the debug log says `prompt.compose bypassed by
-  cc-plugin-sec-default`). The system note then rides the session's first prompt as
-  context (`isComposing`/`isNoteSent`). Verified headless on an org-managed machine.
+  cc-plugin-sec-default`, and the engine prints `vero-dotto: its prompt.compose hook was
+  skipped` every session). So VeroDotto has no `prompt.compose` hook: the system note
+  rides the first prompt of each conversation as context, on every machine.
 - **A string literal in an `update()` callback widens to `string`** and fails the atom's
   union type; `patch($, { ready: 'yes' })` (a `Partial<View>` merge) keeps it narrow.
 - **Name the command by a literal** in `$.command.register` and the `command.run`
   matcher, or `validate` lists the hook as a gate without `.catch`.
+- **Every hook but `session.start`, `turn.start` and `session.end` ends with a `.catch`.**
+  A hook that throws is skipped; `claude plugin validate` flags `ui.close`, `tool.call`
+  and a render that replaces the engine's drawing without one. The handler is `next(e)`
+  on the engine's own events (there it answers what the hook's own `next` settled to and
+  runs nothing twice), `{ text: TOAST.error }` for `/vero-dotto`; the read path's are the
+  exception above. A promise nobody awaits ends in a `.catch` too: a press goes through
+  `pressed()`, and a toast built from a read that may have fallen back is never empty.
 - **Never declare `hooks` in `plugin.json`**; `hooks.json` names the module and nothing
   else (smoke asserts it). **No top-level `bin/`.** **The catalog is VeroPlugins; never
   `version` in its entry.** Carried over from VeroDiff.
@@ -271,14 +541,53 @@ resumes normal work, preparing as a session start would.
    appears to be a binary .docx file. Use a skill for this file type if one is available,
    or a shell command or script that can read the format.` (quoted in the README).
 4. `offset`/`limit` pass through; a PDF read with `pages` is never redirected (tests).
-7. The note is one `session`-scope section, the same text each render; but see the
-   managed-settings gotcha above.
+7. The note rides the first prompt of each conversation as context; see the
+   `prompt.compose` gotcha above.
 
 - **A repeat read sends nothing.** The engine answers a Read of a file the model holds
   unchanged with `file_unchanged`, and a repeated mention with `already_read_file`; the
   band then says `<name> already read, nothing sent`, and stats
   count no read and no saving. Band and stats are written after `next`, from what was
   actually sent - not before, from the outcome.
+- **Read refuses a binary extension before any gate** (engine 2.1.333: Read's
+  `validateInput`, then PreToolUse, then the permission decision, then `tool.run`). So
+  `tool.run` never sees a Read of a `.docx`; the `call` route's rewrite at `tool.call` is the
+  only way to serve one, and what it leaves is exactly this, for the eight `READ_REFUSED`
+  formats VeroDotto converts. Shown the ORIGINAL: deny and ask rules and the mode (the
+  `tool.check` hook decides from the original's verdict), and the `classic.PreToolUse`
+  hooks beneath VeroDotto - PreToolUse hooks in the person's user, project and local
+  settings, and plugins seated beneath. Shown the CACHE path: every plugin's `tool.run`
+  and `tool.judge` hooks; `tool.call` hooks of plugins seated beneath; every plugin's
+  `tool.check` hook; `classic.PermissionRequest` hooks, the person's own PermissionRequest
+  settings hooks included (one keyed on paths answers for the cache path); the
+  `classic.PreToolUse` hooks of plugins seated ABOVE VeroDotto, which includes a guard plugin
+  an organization force-installs; and managed settings PreToolUse hooks, which run above
+  every plugin - for those the rewrite is skipped where `hasOrgReadHook()` finds one
+  (`org-hooks`). The hook entries of plugins an organization force-installs are not in
+  `$.settings.read({ source: 'policy' })`, and the API offers no way to read them: a
+  plugin's `plugin.register` (with its `provides.hooks`) is seen only for plugins loading
+  after the hooking one, and a managed plugin loads before. So such a plugin's hooks are
+  not detected and see the cache path. A "don't ask again" answer to a VeroDotto question
+  can leave an allow rule for a cache path in the person's settings; it matters only after
+  VeroDotto is uninstalled, as the cache path is then the engine's alone to judge. Mentions
+  are judged by deny rules only, as in Claude Code itself (no `tool.call` and no PreToolUse
+  for a mention; `prompt.attachment` comes after the engine's own read, which fails for
+  these formats).
+- **A `classic.PreToolUse` hook that changes `e` for `next` changes the call**: the test kit
+  turns the changed envelope into `updatedInput`, so the re-pointing hook drops it.
+- **Test kit vs engine**: a PreToolUse `ask` beneath the plugins is not folded into
+  `tool.check`'s verdict in the kit (hence `hookAsk`, which does not depend on it), and
+  `context` a `tool.run` hook returns is not seen in the result the test's `$.tool.call`
+  gets (hence the context comes from the `tool.call` hook). A nested `$.tool.call` from a
+  `tool.run` hook skips that hook and runs the plugin's other hooks, `next.origin.plugin`
+  the plugin and a `tool_use_id` at `tool.check`.
+- **A plugin's own `$.tool.call` is bound by no deny rule, and every ask on it becomes an
+  allow** (the types of `$.tool.call`; not seen live): deny rules at every level bind only
+  the model, no dialog opens, and a question - the engine's or a hook's, VeroDotto's own
+  included - is answered yes. Only a `{ deny }` from a hook (or the tool) refuses it.
+  `$.tool.check` still applies the rules. Two guards depend on this: `rulesDeny()` before
+  the `run` route's nested Read, and `own` → deny in `decideHanded()`. The test kit binds
+  a nested call by the rules; the world option `isOwnCallUnbound` runs it the engine's way.
 - **The plan's "prompt.submit fires before mentions are read" is wrong** (debug log,
   2.1.300): `prompt.mention` settles first, then `prompt.submit`, then `turn.start`. A
   band cleared at submit was emptied right after the mention filled it - found live,
@@ -298,6 +607,24 @@ Bash without the note (8). The Bash nudge ships in 1.0 by the owner's decision.
   CI parses each script under `bash:3.2` in docker.
 - **Cut text by characters, never `cut -c`** on user text (GNU cut counts bytes). The
   script cuts only hex hashes.
+- **A path or key reaches awk through `ENVIRON`, never `-v`**: `-v` reads backslash
+  escapes, so `a\b/doc.docx` and `a\\b/doc.docx` would match each other's row in `memo.tsv`,
+  `saves.tsv` or `index.tsv`.
+- **`$( )` drops every trailing line break**, and with it the end of a name that ends
+  in one: `pwd -P` of a folder `d<LF>` reads as `d`. A path the script compares or deletes
+  by is taken in with `capture VAR cmd …` (the output plus a sentinel, less exactly one
+  line break, set with `printf -v`), or cut with `${p##*/}` / `${p%/}`; `dirname` and
+  `basename` get `--`.
+- **bash runs a trap only after the foreground command ends**: a TERM to a shell waiting
+  for a `( … )` subshell is held until that subshell is done, and a KILL leaves it running.
+  Save therefore works in the script's own process, starts its one child with `&` and
+  waits with `wait` (which a trapped signal interrupts), and its traps only set a flag.
+- **bash's `cd -P` and `pwd -P` work from the path text bash holds, not from `getcwd`**:
+  after the shell's folder is renamed and a link put at its old name, `pwd -P` names the
+  link's side. Save's path checks hold for links and names that are in the folder when it
+  starts; a folder renamed or relinked by someone else while the save runs is outside what
+  Save guards against (the README says so), and so is a hostile environment
+  (`VERODOTTO_DIR`, `BASH_ENV`).
 - **`sha256sum` and `shasum` prefix their line with `\\` when the file name holds a backslash**,
   which every Windows path does, so `sha256_file()` drops a leading backslash from the
   hash; the uv download's checksum check failed on the Windows runner with
@@ -311,8 +638,21 @@ Bash without the note (8). The Bash nudge ships in 1.0 by the owner's decision.
 - **`.gitattributes` pinning `eol=lf` is load-bearing**; the fixtures are marked `-text`
   so their bytes never change.
 - **Purge must not trust the path.** `is_cache_dir()` takes an absolute path named
-  `verodotto`, or one holding `ready` or `docs/`; never `/` or `$HOME`. The module checks
-  `isCacheDir()` first too.
+  `verodotto`, or one whose `ready` starts with setup's own marker; it resolves the path
+  (`pwd -P`) and refuses `/`, the physical `$HOME` and a symbolic link. The module's
+  `isCacheDir()` holds the same name-or-marker rule and refuses before asking the script.
+  `clean`, `remove_doc()` and `swap_doc()` assert it too before deleting or moving under
+  `docs/`. Entries of `docs/` are taken as they are - never a glob with a trailing slash,
+  which follows a link to a folder - and a link is skipped; `is_doc()` takes a
+  `docs/<key>` only as a real folder whose `doc.md` and `meta.json` are regular files, so
+  a link there is converted again, never served or saved. `swap_doc()` removes only a
+  lock it took.
+- **The script runs under `umask 077`**: the cache holds documents' full text. A copy
+  saved next to an original, and its pictures folder, are written with the caller's
+  umask, and never through a symbolic link. A cache made with looser modes is narrowed when the script converts or
+  sets up (`tighten_cache()`, once: only while the folder is not 700, and only after
+  `is_cache_dir()`): the folder and `docs/` to 700, its top-level files to 600 - never
+  recursively, as `uv-cache/` is large. Not on Windows, where chmod changes nothing.
 
 **Converters**
 
@@ -334,6 +674,11 @@ Bash without the note (8). The Bash nudge ships in 1.0 by the owner's decision.
   in `html_to_md()` or they leak into the markdown.
 - **The context says the markdown came from the cache.** Without it the model noticed the
   `doc.md` path in the cache and wondered whether it read the right file.
+- **The unpacked-size guard trusts what the zip declares, and so does Python's
+  `zipfile`**: it stops reading each member at its declared size (a member that inflates
+  past it reads as damaged), so an archive that understates its sizes cannot unpack more
+  than it declares. A PDF is not covered at all; the watchdog (`--timeout`) is what ends
+  that.
 - **`.msg` has no fixture**: nothing free writes one. `msg_md()` reads the MAPI streams
   (`__substg1.0_0037001F` subject, `1000` body, `0C1A`/`5D01` sender, `0E04`/`0E03`
   recipients, `__attach_version1.0_*` names); check it on a real file when touching it.
@@ -397,7 +742,12 @@ user-facing notes.
 
 ### 2. Check the converters for updates
 
-The Python pins live in `convert.py`'s PEP 723 header, which Dependabot does not read:
+The Python pins live in `convert.py`'s PEP 723 header, which Dependabot does not read.
+The header's `[tool.uv] exclude-newer` date freezes everything the pins pull in: nothing
+published after it is installed. **The date moves together with the pins**: a pin bump
+sets it to a recent day on which the new pins resolve (`tests/convert.sh` from scratch
+proves it). Either change alters the header, so `ready`'s `expect` no longer matches and
+every user sets up once more.
 
 ```bash
 VD=~/.cache/verodotto

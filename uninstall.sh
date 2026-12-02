@@ -52,7 +52,11 @@ if [ "$PURGE" = 1 ]; then
   else
     echo "The cache holds the text of every document VeroDotto converted, and its converters:"
     printf '  %s  %s\n' "$(du -sh "$CACHE" 2>/dev/null | cut -f1)" "$CACHE"
-    if [ "$YES" != 1 ] && [ -t 0 ]; then
+    if [ "$YES" != 1 ] && [ ! -t 0 ]; then
+      echo "Kept: there is no terminal to ask on. To delete it, run again with --purge -y."
+      exit 1
+    fi
+    if [ "$YES" != 1 ]; then
       printf 'Delete it? [y/N] '
       read -r answer
       case "$answer" in y|Y|yes|YES) ;; *) echo "Kept."; PURGE=0 ;; esac

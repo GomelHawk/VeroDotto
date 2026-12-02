@@ -12,11 +12,13 @@
 #   "striprtf==0.0.33",
 #   "olefile==0.47",
 # ]
+# [tool.uv]
+# exclude-newer = "2026-11-30T00:00:00Z"
 # ///
 """VeroDotto's converters: one document in, doc.md and meta.json out.
 
     convert.py convert SRC OUTDIR [--max-sheet-cells N] [--max-sheet-rows N]
-                                  [--max-tokens N] [--timeout S]
+                                  [--max-tokens N] [--timeout S] [--images DIR]
     convert.py --selftest     convert one built-in sample per format, print versions
 
 Run by verodotto.sh through `uv run --script`, which installs the pinned dependencies
@@ -32,6 +34,7 @@ import argparse
 import datetime as dt
 import email
 import email.policy
+import hashlib
 import io
 import itertools
 import json
@@ -39,12 +42,15 @@ import math
 import os
 import posixpath
 import re
+import secrets
 import sys
+import unicodedata
 import tempfile
 import threading
 import zipfile
 from importlib.metadata import version
 from pathlib import Path
+from urllib.parse import unquote
 
 PAGE_IMAGE_TOKENS = 1600
 LITTLE_TEXT_CHARS_PER_PAGE = 200
@@ -110,7 +116,7 @@ def plural(n: int, word: str) -> str:
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
-def lost_items(path: Path, ext: str, extra: list[str]) -> list[str]:
+def lost_items(path: Path, ext: str, extra: list[str], count_images: bool = True) -> list[str]:
     """What markdown cannot hold, counted where it can be: images, charts, objects."""
     lost: list[str] = []
     names: list[str] = []
@@ -139,13 +145,210 @@ def lost_items(path: Path, ext: str, extra: list[str]) -> list[str]:
     images = [n for n in names if re.search(r"(^|/)(media|Pictures|images?)/[^/]+$", n, re.IGNORECASE)]
     charts = [n for n in names if re.search(r"/charts/chart\d+\.xml$", n)]
     objects = [n for n in names if "/embeddings/" in n or re.match(r"Object \d+/content\.xml$", n)]
-    if images:
+    if images and count_images:
         lost.append(plural(len(images), "image"))
     if charts:
         lost.append(plural(len(charts), "chart"))
     if objects:
         lost.append(plural(len(objects), "embedded object"))
     return lost + extra
+
+
+# --- pictures --------------------------------------------------------------------------
+
+# The formats whose embedded pictures can be written beside the markdown and linked.
+PICTURE_FORMATS = {".docx", ".pptx", ".odt", ".odp", ".epub", ".xlsx", ".pdf"}
+MAX_PICTURES = 200
+MAX_PICTURE_BYTES = 10 * 1024 * 1024
+MAX_PICTURES_BYTES = 50 * 1024 * 1024
+LEFT_OUT = {
+    "kind": "not PNG, JPEG, GIF or WebP",
+    "size": "over 10 MB",
+    "limit": "past 200 pictures or 50 MB",
+    "unreadable": "linked or unreadable",
+}
+
+
+def picture_kind(head: bytes) -> str | None:
+    """A picture's kind from its first bytes, never from a name: png, jpg, gif, webp."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def clean_alt(alt: str) -> str:
+    """Alt text that cannot break out of `![...]`: one line, no brackets, 200 characters."""
+    out = []
+    for ch in alt or "":
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            ch = " "
+        out.append({"[": "(", "]": ")", "\\": "/"}.get(ch, ch))
+    text = re.sub(r"\s+", " ", "".join(out)).strip()[:200].strip()
+    return text or "picture"
+
+
+def zip_member(base: str, href: str) -> str | None:
+    """A reference inside a zip resolved against `base`, or None when it points outside
+    it: a scheme (http:, data:, file:), an absolute path, or `..` past the root."""
+    href = unquote((href or "").split("#")[0]).strip()
+    if not href or "\\" in href or href.startswith("/") or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", href):
+        return None
+    name = posixpath.normpath(posixpath.join(base, href))
+    if name == ".." or name.startswith("../") or name.startswith("/"):
+        return None
+    return name
+
+
+class Pictures:
+    """The embedded pictures of one document. Off (no folder): each picture of a kind
+    that could be linked is counted, the markdown is unchanged. On: each is written once
+    to the folder under a generated name, and its place in the text gets a token that
+    finish() turns into a link to the final folder. Nothing is ever fetched."""
+
+    def __init__(self, folder: Path | None = None, link_dir: str | None = None):
+        self.folder = folder
+        self.link_dir = (link_dir or "").rstrip("/\\")
+        self.nonce = secrets.token_hex(8)
+        self.links: dict[str, str] = {}
+        self.found = 0
+        self.names: list[str] = []
+        self.by_hash: dict[str, str] = {}
+        self.total = 0
+        self.left: dict[str, int] = {}
+
+    @property
+    def is_on(self) -> bool:
+        return self.folder is not None
+
+    def skip(self) -> None:
+        """A picture that is not in the file (a link to elsewhere) or cannot be read."""
+        self.left["unreadable"] = self.left.get("unreadable", 0) + 1
+
+    def failed(self) -> None:
+        """Picture code that failed. It also runs for the count with pictures off, so a
+        failure costs that picture (left out where they are linked), never the text."""
+        if self.is_on:
+            self.skip()
+
+    def add(self, opener, alt: str = "", size: int | None = None) -> str | None:
+        """One picture at its place. `opener()` gives a binary stream; `size` is the
+        declared size where the container states one. A token, or None (off, left out)."""
+        reason = None
+        try:
+            if self.is_on and size is not None and size > MAX_PICTURE_BYTES:
+                reason = "size"
+            elif self.is_on and (
+                len(self.names) >= MAX_PICTURES
+                or self.total >= MAX_PICTURES_BYTES
+                or self.total + (size or 0) > MAX_PICTURES_BYTES
+            ):
+                # the caps are reached: left out before a byte of it is read
+                reason = "limit"
+            else:
+                with opener() as stream:
+                    head = stream.read(16)
+                    kind = picture_kind(head)
+                    if kind is None:
+                        reason = "kind"
+                    else:
+                        self.found += 1
+                        if not self.is_on:
+                            return None
+                        data = head
+                        while len(data) <= MAX_PICTURE_BYTES:
+                            chunk = stream.read(65536)
+                            if not chunk:
+                                break
+                            data += chunk
+                        if len(data) > MAX_PICTURE_BYTES:
+                            reason = "size"
+        except Exception:
+            reason = "unreadable"
+        if reason is not None:
+            self.left[reason] = self.left.get(reason, 0) + 1
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        name = self.by_hash.get(digest)
+        if name is None:
+            if len(self.names) >= MAX_PICTURES or self.total + len(data) > MAX_PICTURES_BYTES:
+                self.left["limit"] = self.left.get("limit", 0) + 1
+                return None
+            name = f"image-{len(self.names) + 1:03d}.{kind}"
+            self.folder.mkdir(parents=True, exist_ok=True)
+            (self.folder / name).write_bytes(data)
+            self.names.append(name)
+            self.by_hash[digest] = name
+            self.total += len(data)
+        token = f"VDPIC{self.nonce}N{len(self.links)}Z"
+        target = f"{self.link_dir}/{name}"
+        if re.search(r"[\s()<>]", target):
+            target = f"<{target}>"
+        self.links[token] = f"![{clean_alt(alt)}]({target})"
+        return token
+
+    def blob(self, data: bytes, alt: str = "") -> str | None:
+        return self.add(lambda: io.BytesIO(data), alt, len(data))
+
+    def member(self, z: zipfile.ZipFile, name: str | None, alt: str = "") -> str | None:
+        """A zip member, its declared size checked before a byte is read."""
+        if name is None:
+            if self.is_on:
+                self.skip()
+            return None
+        try:
+            info = z.getinfo(name)
+        except KeyError:
+            if self.is_on:
+                self.skip()
+            return None
+        return self.add(lambda: z.open(info), alt, info.file_size)
+
+    def strip(self, md: str) -> str:
+        """The markdown with every picture's place removed: text only."""
+        return re.sub(f"VDPIC{self.nonce}N\\d+Z", "", md)
+
+    def left_out(self) -> str:
+        n = sum(self.left.values())
+        why = "; ".join(f"{count} {LEFT_OUT[key]}" for key, count in self.left.items())
+        return f"{plural(n, 'picture')} left out ({why})" if n else ""
+
+    def finish(self, md: str) -> str:
+        """Tokens to links, and one sentence at the end naming what was left out."""
+        md = re.sub(f"VDPIC{self.nonce}N\\d+Z", lambda m: self.links.get(m.group(0), ""), md)
+        note = self.left_out()
+        if self.is_on and note:
+            md = md.rstrip("\n") + f"\n\n*{note[0].upper()}{note[1:]}.*\n"
+        return md
+
+
+def place(token: str | None) -> list[str]:
+    """A picture's own line in the markdown, where it was linked."""
+    return [token, ""] if token else []
+
+
+# --- unpacked size ----------------------------------------------------------------------
+
+# Every format read as a zip, directly or through its library.
+ZIP_FORMATS = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub"}
+# Past this, the sizes a zip declares for its members in all, it is not converted: a small
+# file that unpacks to gigabytes would fill the memory of the converter.
+MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
+
+
+def unpacked_size(path: Path) -> int:
+    """What the zip's central directory declares its members unpack to; nothing is read
+    from the members. 0 for a file that is no zip: it converts, or fails, as always."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            return sum(info.file_size for info in z.infolist())
+    except (zipfile.BadZipFile, OSError):
+        return 0
 
 
 # --- markdown helpers ------------------------------------------------------------------
@@ -179,8 +382,9 @@ def md_table(rows: list[list]) -> str:
     return "\n".join(lines)
 
 
-def html_to_md(html: str) -> tuple[str, int]:
-    """Clean HTML to markdown: scripts, styles and navigation out, images counted."""
+def html_to_md(html: str, picture=None) -> tuple[str, int]:
+    """Clean HTML to markdown: scripts, styles and navigation out, images counted.
+    `picture(src, alt)` may give a picture's token, which stands at its place."""
     from bs4 import BeautifulSoup, Comment, Declaration, Doctype, ProcessingInstruction
     from markdownify import markdownify
 
@@ -194,7 +398,11 @@ def html_to_md(html: str) -> tuple[str, int]:
     for img in soup.find_all("img"):
         images += 1
         alt = img.get("alt") or ""
-        img.replace_with(f"[image: {alt}]" if alt else "")
+        try:
+            token = picture(img.get("src") or "", alt) if picture else None
+        except Exception:
+            token = None
+        img.replace_with(f" {token} " if token else f"[image: {alt}]" if alt else "")
     md = markdownify(str(soup), heading_style="ATX", bullets="-")
     return re.sub(r"\n{3,}", "\n\n", md).strip() + "\n", images
 
@@ -202,21 +410,30 @@ def html_to_md(html: str) -> tuple[str, int]:
 # --- converters ------------------------------------------------------------------------
 
 
-def docx_md(path: Path) -> tuple[str, list[str]]:
+def docx_md(path: Path, pictures: Pictures) -> tuple[str, list[str]]:
     import mammoth
 
-    # images are left out (counted from the zip), never inlined as base64
-    def no_image(image):
-        return {"src": "", "alt": image.alt_text or ""}
+    # never inlined as base64: counted, or written beside the markdown and linked; an
+    # image linked to a file or address outside the document is never opened
+    def image(image):
+        try:
+            token = pictures.add(image.open, image.alt_text or "")
+        except Exception:
+            pictures.failed()
+            token = None
+        return {"src": token or "", "alt": getattr(image, "alt_text", "") or ""}
 
     with open(path, "rb") as f:
-        result = mammoth.convert_to_html(f, convert_image=mammoth.images.img_element(no_image))
-    return html_to_md(result.value)[0], []
+        result = mammoth.convert_to_html(
+            f, convert_image=mammoth.images.img_element(image), external_file_access=False
+        )
+    return html_to_md(result.value, lambda src, alt: src if src in pictures.links else None)[0], []
 
 
-def pptx_md(path: Path) -> tuple[str, list[str]]:
+def pptx_md(path: Path, pictures: Pictures) -> tuple[str, list[str]]:
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.shapes.picture import Picture
 
     deck = Presentation(str(path))
     out: list[str] = []
@@ -224,6 +441,19 @@ def pptx_md(path: Path) -> tuple[str, list[str]]:
     def shape_md(shape) -> list[str]:
         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
             return [line for s in shape.shapes for line in shape_md(s)]
+        if isinstance(shape, Picture):
+            try:
+                blob = shape.image.blob
+            except Exception:
+                # linked to a file outside the presentation: never opened
+                if pictures.is_on:
+                    pictures.skip()
+                return []
+            try:
+                return place(pictures.blob(blob, "".join(shape._element.xpath("./p:nvPicPr/p:cNvPr/@descr"))))
+            except Exception:
+                pictures.failed()
+                return []
         if getattr(shape, "has_table", False):
             return [md_table([[c.text for c in row.cells] for row in shape.table.rows]), ""]
         if getattr(shape, "has_text_frame", False):
@@ -335,6 +565,18 @@ def ods_sheets(path: Path):
 SHEET_READERS = {".xlsx": xlsx_sheets, ".xls": xls_sheets, ".ods": ods_sheets}
 
 
+def xlsx_pictures(path: Path, pictures: Pictures) -> list[str]:
+    """A workbook's pictures, listed at the end: the cells they sit on are not kept."""
+    out: list[str] = []
+    try:
+        with zipfile.ZipFile(path) as z:
+            for name in sorted(n for n in z.namelist() if re.fullmatch(r"xl/media/[^/]+", n)):
+                out += place(pictures.member(z, name))
+    except Exception:
+        pictures.failed()
+    return ["## Pictures", "", *out] if out else []
+
+
 def sheets_md(path: Path, ext: str, max_cells: int, max_rows: int, max_tokens: int) -> tuple[str, list[str], str]:
     """The whole workbook, one table per sheet - or, past the limits, a summary."""
     sizes = [(name, rows, cols) for name, rows, cols, _ in SHEET_READERS[ext](path)]
@@ -368,23 +610,59 @@ def sheets_md(path: Path, ext: str, max_cells: int, max_rows: int, max_tokens: i
     return "\n".join(out), lost, "summary"
 
 
-def odt_md(path: Path) -> tuple[str, list[str]]:
+def odf_alt(image) -> str:
+    """A picture's description in ODF: the title or description of its frame."""
+    from odf import teletype
+
+    frame = image.parentNode
+    for node in getattr(frame, "childNodes", []):
+        if qname(node) in ("title", "desc"):
+            text = teletype.extractText(node).strip()
+            if text:
+                return text
+    return ""
+
+
+def odf_pictures(z: zipfile.ZipFile, images, pictures: Pictures, done: set) -> list[str]:
+    """The pictures among `images` (draw:image nodes) not placed yet, one line each."""
+    out: list[str] = []
+    for image in images:
+        if id(image) in done:
+            continue
+        done.add(id(image))
+        try:
+            out += place(pictures.member(z, zip_member("", image.getAttribute("href") or ""), odf_alt(image)))
+        except Exception:
+            pictures.failed()
+    return out
+
+
+def odt_md(path: Path, pictures: Pictures) -> tuple[str, list[str]]:
     """Headings, paragraphs, lists and tables, in document order: odfpy, no layout."""
-    from odf import office, teletype
+    from odf import draw, office, teletype
     from odf.opendocument import load
 
     doc = load(str(path))
     out: list[str] = []
+    z = zipfile.ZipFile(path)
+    done: set = set()
+
+    def pictures_in(node) -> list[str]:
+        return odf_pictures(z, node.getElementsByType(draw.Image), pictures, done)
 
     def walk(node, depth: int = 0) -> None:
         kind = qname(node)
         if kind == "h":
             level = int(node.getAttribute("outlinelevel") or 1)
             out.extend([f"{'#' * min(level, 6)} {teletype.extractText(node).strip()}", ""])
+            out.extend(pictures_in(node))
         elif kind == "p":
             text = teletype.extractText(node).strip()
             if text:
                 out.extend([text, ""])
+            out.extend(pictures_in(node))
+        elif kind == "frame":
+            out.extend(pictures_in(node))
         elif kind == "list":
             for item in node.childNodes:
                 if qname(item) != "list-item":
@@ -397,6 +675,7 @@ def odt_md(path: Path) -> tuple[str, list[str]]:
                         text = teletype.extractText(child).strip()
                         if text:
                             out.append(f"{'  ' * depth}- {text}")
+                        out.extend(pictures_in(child))
             if depth == 0:
                 out.append("")
         elif kind == "table":
@@ -406,18 +685,28 @@ def odt_md(path: Path) -> tuple[str, list[str]]:
                 walk(child, depth)
 
     # a loaded document's .text is a text node; the body holds the office:text element
-    for root in doc.body.getElementsByType(office.Text):
-        walk(root)
+    try:
+        roots = doc.body.getElementsByType(office.Text)
+        for root in roots:
+            walk(root)
+        # pictures the walk did not place (in a table, say): listed at the end
+        rest = [line for root in roots for line in pictures_in(root)]
+        if rest:
+            out.extend(["## Pictures", "", *rest])
+    finally:
+        z.close()
     return "\n".join(out), []
 
 
-def odp_md(path: Path) -> tuple[str, list[str]]:
-    """Text per slide, speaker notes after it: odfpy, no layout."""
+def odp_md(path: Path, pictures: Pictures) -> tuple[str, list[str]]:
+    """Text per slide, its pictures, speaker notes after it: odfpy, no layout."""
     from odf import draw, presentation, teletype, text
     from odf.opendocument import load
 
     doc = load(str(path))
     out = []
+    z = zipfile.ZipFile(path)
+    done: set = set()
     for i, page in enumerate(doc.getElementsByType(draw.Page), 1):
         title = page.getAttribute("name") or ""
         notes_nodes = page.getElementsByType(presentation.Notes)
@@ -434,11 +723,16 @@ def odp_md(path: Path) -> tuple[str, list[str]]:
             line = teletype.extractText(p).strip()
             if line:
                 lines.append(line)
+        images = [im for im in page.getElementsByType(draw.Image) if not any(_inside(im, n) for n in notes_nodes)]
         out.append(f"## Slide {i}" + (f": {title}" if title and not title.startswith("page") else ""))
         out.extend(lines)
+        linked = odf_pictures(z, images, pictures, done)
+        if linked:
+            out += ["", *linked]
         if notes_text:
             out += ["", "### Notes", *notes_text]
         out.append("")
+    z.close()
     return "\n".join(out), []
 
 
@@ -456,8 +750,36 @@ def rtf_md(path: Path) -> tuple[str, list[str]]:
     return rtf_to_text(path.read_bytes().decode("latin-1"), errors="ignore"), []
 
 
-def pdf_md(path: Path) -> tuple[str, list[str], int]:
-    """Text per page, tables as markdown tables: pdfplumber (pdfminer underneath)."""
+def pdf_pictures(page, pictures: Pictures) -> list[str]:
+    """A page's JPEG pictures, top to bottom: only streams whose one filter is DCTDecode,
+    which are JPEG files as they are. Others (Flate, JPX, JBIG2) would need decoding."""
+    out: list[str] = []
+    try:
+        images = sorted(page.images, key=lambda im: im.get("top", 0))
+    except Exception:
+        pictures.failed()
+        return out
+    for im in images:
+        try:
+            stream = im.get("stream")
+            try:
+                filters = [getattr(f, "name", f) for f, _ in stream.get_filters()]
+            except Exception:
+                filters = []
+            if filters not in (["DCTDecode"], ["DCT"]):
+                if pictures.is_on:
+                    pictures.left["kind"] = pictures.left.get("kind", 0) + 1
+                continue
+            raw = stream.get_rawdata()
+            size = len(raw) if raw is not None else None
+            out += place(pictures.add(lambda: io.BytesIO(stream.get_data()), "", size))
+        except Exception:
+            pictures.failed()
+    return out
+
+
+def pdf_md(path: Path, pictures: Pictures) -> tuple[str, list[str], int]:
+    """Text per page, tables as markdown tables, then the page's pictures: pdfplumber."""
     import pdfplumber
 
     out: list[str] = []
@@ -483,11 +805,14 @@ def pdf_md(path: Path) -> tuple[str, list[str], int]:
                 text = (rest.extract_text() or "").strip()
                 if text:
                     out.append(text)
+            linked = pdf_pictures(page, pictures)
+            if linked:
+                out += ["", *linked]
             out.append("")
     return "\n".join(out), [], pages
 
 
-def epub_md(path: Path) -> tuple[str, list[str]]:
+def epub_md(path: Path, pictures: Pictures) -> tuple[str, list[str]]:
     """The spine's chapters in reading order."""
     import warnings
 
@@ -507,11 +832,16 @@ def epub_md(path: Path) -> tuple[str, list[str]]:
             href = manifest.get(ref.get("idref", ""))
             if not href:
                 continue
+            chapter = posixpath.normpath(posixpath.join(base, href))
             try:
-                html = z.read(posixpath.normpath(posixpath.join(base, href))).decode("utf-8", "replace")
+                html = z.read(chapter).decode("utf-8", "replace")
             except KeyError:
                 continue
-            md, _ = html_to_md(html)
+            # a picture is a member of this book, resolved inside it; nothing else is read
+            md, _ = html_to_md(
+                html,
+                lambda src, alt, d=posixpath.dirname(chapter): pictures.member(z, zip_member(d, src), alt),
+            )
             if md.strip():
                 out += [md, ""]
     return "\n".join(out), []
@@ -606,23 +936,46 @@ def versions() -> dict:
     return {"python": sys.version.split()[0], **{lib: version(lib) for lib in libs}}
 
 
-def convert(src: Path, out: Path, max_cells: int, max_rows: int, max_tokens: int) -> dict:
+def convert(src: Path, out: Path, max_cells: int, max_rows: int, max_tokens: int, images: str | None = None) -> dict:
+    """`images`: the folder the links name - where verodotto.sh puts this conversion,
+    not `out`, which is only where it is written first."""
     ext = src.suffix.lower()
     if ext not in FORMATS:
         raise SystemExit(f"not a format VeroDotto converts: {ext}")
+    if ext in ZIP_FORMATS and unpacked_size(src) > MAX_UNPACKED_BYTES:
+        meta = {
+            "source": src.name, "ext": ext, "size": src.stat().st_size, "mdChars": 0, "mdTokens": 0,
+            "origTokens": 0, "isLowerBound": True, "lost": [], "converter": converter_name(ext),
+            "kind": "full", "convertedAt": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "keep": "too-large-unpacked",
+        }
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "doc.md").write_text("", encoding="utf-8")
+        (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8")
+        return meta
     kind = "full"
     pages = None
     keep = None
+    is_linking = images is not None and ext in PICTURE_FORMATS
+    pictures = Pictures(out / "images", images) if is_linking else Pictures()
 
     if ext in SHEETS:
         md, extra_lost, kind = sheets_md(src, ext, max_cells, max_rows, max_tokens)
+        if ext == ".xlsx":
+            md = "\n".join([md, "", *xlsx_pictures(src, pictures)])
     elif ext == ".pdf":
-        md, extra_lost, pages = pdf_md(src)
-        text_chars = len(re.sub(r"<!-- Page \d+ -->|\s", "", md))
+        md, extra_lost, pages = pdf_md(src, pictures)
+        # picture links are no text: a scan stays a scan
+        text_chars = len(re.sub(r"<!-- Page \d+ -->|\s", "", pictures.strip(md)))
         if text_chars < LITTLE_TEXT_CHARS_PER_PAGE * max(pages, 1):
             keep = "little-text"
+    elif ext in PICTURE_FORMATS:
+        md, extra_lost = CONVERTERS[ext][0](src, pictures)
     else:
         md, extra_lost = CONVERTERS[ext][0](src)
+    md = pictures.finish(md)
+    if is_linking and pictures.left_out():
+        extra_lost = extra_lost + [pictures.left_out()]
 
     md = re.sub(r"\n{3,}", "\n\n", md.replace("\r\n", "\n").replace("\r", "\n")).strip() + "\n"
     if not md.strip() and keep is None:
@@ -636,7 +989,7 @@ def convert(src: Path, out: Path, max_cells: int, max_rows: int, max_tokens: int
         "mdTokens": estimate_tokens(md),
         "origTokens": orig,
         "isLowerBound": is_floor,
-        "lost": lost_items(src, ext, extra_lost),
+        "lost": lost_items(src, ext, extra_lost, count_images=not is_linking),
         "converter": converter_name(ext),
         "kind": kind,
         "convertedAt": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -645,6 +998,10 @@ def convert(src: Path, out: Path, max_cells: int, max_rows: int, max_tokens: int
         meta["keep"] = keep
     if pages is not None:
         meta["pages"] = pages
+    if ext in PICTURE_FORMATS:
+        meta["pictures"] = pictures.found
+    if is_linking:
+        meta["images"] = pictures.names
     out.mkdir(parents=True, exist_ok=True)
     (out / "doc.md").write_text(md, encoding="utf-8", newline="\n")
     (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -800,13 +1157,14 @@ def main() -> None:
     parser.add_argument("--max-sheet-rows", type=int, default=20)
     parser.add_argument("--max-tokens", type=int, default=50000)
     parser.add_argument("--timeout", type=float, default=100)
+    parser.add_argument("--images", default=None)
     args = parser.parse_args()
     # A conversion that hangs (a hostile PDF) must not hold the read: past the limit the
     # process ends and the plugin reads the original. A timer works on every OS.
     watchdog = threading.Timer(args.timeout, lambda: os._exit(124))
     watchdog.daemon = True
     watchdog.start()
-    convert(Path(args.src), Path(args.out), args.max_sheet_cells, args.max_sheet_rows, args.max_tokens)
+    convert(Path(args.src), Path(args.out), args.max_sheet_cells, args.max_sheet_rows, args.max_tokens, args.images)
     watchdog.cancel()
 
 

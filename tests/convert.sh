@@ -17,6 +17,7 @@ VD="$ROOT/plugins/vero-dotto/scripts/verodotto.sh"
 FIX="$ROOT/tests/fixtures"
 
 WORK="$(mktemp -d 2>/dev/null || mktemp -d -t verodotto)"
+[ -n "$WORK" ] && [ -d "$WORK" ] || { echo "no temporary folder"; exit 1; }
 trap 'rm -rf "$WORK"' EXIT
 [ -n "${VERODOTTO_DIR:-}" ] || export VERODOTTO_DIR="$WORK/cache"
 # Isolation: everything runs with an empty home folder, which must still be empty at the
@@ -79,6 +80,18 @@ cyrt="$(convert cyrillic.docx | sed -n 2p | grep -o '"mdTokens": *[0-9]*' | grep
 [ $((latt * 4)) -ge "$lat" ] && [ $((cyrt * 3)) -ge "$cyr" ] && [ $((cyrt * 4)) -gt "$cyr" ] \
   && ok "Cyrillic text is estimated at 3 characters a token, Latin at 4" \
   || no "Cyrillic text is estimated at 3 characters a token, Latin at 4" "latin $lat/$latt cyrillic $cyr/$cyrt"
+
+echo
+echo "== pictures =="
+# --images: each picture a file in the conversion's images/, linked where it stood
+for name in spec.docx deck.pptx doc.odt; do
+  out="$(bash "$VD" convert "$FIX/$name" --images 2>/dev/null)"
+  dir="$(printf '%s' "$out" | head -n 1 | cut -f1)"; command -v cygpath >/dev/null 2>&1 && dir="$(cygpath -u "$dir")"
+  link="$(printf '%s' "$out" | head -n 1 | cut -f1)/images/image-001."
+  if grep -qF -- "]($link" "$dir/doc.md" && [ -n "$(ls "$dir/images" 2>/dev/null)" ]; then ok "$name: its picture is a file, linked"
+  else no "$name: its picture is a file, linked" "$(head -c 300 "$dir/doc.md" 2>/dev/null)"; fi
+  if md_of "$(convert "$name")" | grep -q '/images/image-'; then no "$name without --images links nothing"; else ok "$name without --images links nothing"; fi
+done
 
 echo
 echo "== cache =="

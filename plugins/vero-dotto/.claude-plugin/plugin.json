@@ -2,7 +2,7 @@
   "name": "vero-dotto",
   "displayName": "VeroDotto",
   "description": "Read true. Spend less. Claude reads your docx, pdf, spreadsheets and OpenDocument files as clean markdown - converted automatically, cached, with the token saving shown.",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": {
     "name": "Dmitry Koshelenko",
     "url": "https://github.com/GomelHawk"
@@ -85,6 +85,12 @@
       "title": "Conversion time limit, seconds",
       "description": "A conversion that takes longer is stopped and the original file is read instead.",
       "default": 100
+    },
+    "images": {
+      "type": "boolean",
+      "title": "Include pictures",
+      "description": "On: each picture of a document is saved as a file in the cache and linked from its markdown, so Claude opens the ones it needs. Off: pictures are only counted, and the row offers + images for one document.",
+      "default": true
     }
   }
 }

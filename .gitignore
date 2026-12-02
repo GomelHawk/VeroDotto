@@ -3,3 +3,5 @@
 .idea
 # written by Claude Code beside a mod it loads from this folder; extends a git-ignored file
 plugins/vero-dotto/tsconfig.json
+# Python bytecode, written beside convert.py when it is compiled or imported
+__pycache__/

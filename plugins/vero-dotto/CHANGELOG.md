@@ -1,5 +1,109 @@
 # Changelog
 
+## 1.1.0 - 2026-12-02
+
+### New
+
+- **Pictures, when Claude needs them.** Claude gets a document's text with each picture
+  saved as a file and linked where it stood, to open only the ones it needs - by default.
+  The new **images** option turns it off; then a document with pictures shows **+ images**
+  in the row above the prompt, and that button or `/vero-dotto images <file>` links them
+  for one document. Works for Word, PowerPoint, Excel, OpenDocument text and slides, EPUB
+  and PDF.
+- **Saved copies keep their pictures.** **Save markdown next to original** and
+  `/vero-dotto save` write the pictures the text links into a folder beside the copy
+  (`spec.docx.images`), and the copy links them there.
+
+### Changed
+
+- **Your PreToolUse hooks see the original document.** When Claude opens a document, your
+  hooks, your rules and Claude Code's question judge the original file by its own name,
+  before anything is converted. Where your organization's hooks check Claude's reads, Word,
+  Excel, PowerPoint, OpenDocument and EPUB files are not converted, and the row says why.
+- When your rules ask before Claude reads a document named in your message, it is converted
+  only after you answer.
+
+- **Setup installs the same versions on every machine.** The libraries the converters
+  rely on are now fixed by date, so a release published later never reaches your setup;
+  the converters set themselves up once more after this update.
+
+- **Documents convert right after `/clear`.** A document in the first prompt after
+  `/clear` could be read as it is, with "not set up" in the row, although the converters
+  were ready; VeroDotto now checks them at that first document.
+- **No more "prompt.compose hook was skipped".** Where an organization manages Claude
+  Code, every session showed `vero-dotto: its prompt.compose hook was skipped`. The short
+  note that tells Claude to open documents with Read now always comes with your first
+  message of a conversation - also the first one after `/clear` - so the message is gone.
+- A copy installed from somewhere else offers to remove the marketplace it came from only
+  when that marketplace holds Vero plugins only.
+
+### Fixed
+
+- A session, a turn and `/clear` go on even when Claude Code cannot save the plugin's
+  state; `/vero-dotto` is always there.
+- **Your permission rules decide about a markdown copy.** A `<file>.md` next to a document
+  is read only where Claude Code's own rules allow it, and one that is a symbolic link is
+  not used.
+- **A document that would unpack to over 1 GB is not converted.** It is read as it is,
+  and the row says why, instead of filling the memory while converting.
+- **A document you deny to Claude is not converted.** VeroDotto leaves it alone instead
+  of converting it first.
+- **`/vero-dotto purge` deletes only VeroDotto's own cache.** A folder that is not one,
+  your home folder under any spelling, or a symbolic link is refused.
+- **Save never writes through a symbolic link.** A `<file>.md` that is a link is refused.
+- **The cache is private to you.** Converted text is readable by your user only.
+- **The note to open documents with Read is not lost** when the first message of a
+  conversation fails; the next one carries it.
+- A document your permission rules deny is not read in any other form either: not
+  through an `@` mention, a markdown copy next to it, `/vero-dotto show`, `/vero-dotto
+  save` or the row's Save.
+- A converted document is read only while your rules allow its original: a rule you add
+  later, or `/clear`, counts at once.
+- The note to open documents with Read and the line that pictures were linked come only
+  with a message you send yourself, and wait for the next one when a message does not
+  go through.
+- **+ images** and `/vero-dotto images` respect a pause, the size limit and a markdown
+  copy next to the document, and a second press while the first is working is ignored.
+- Two conversions of the same document at once no longer get in each other's way.
+- A cache made by an earlier version is made private to you the next time VeroDotto
+  converts.
+- A document with many large pictures converts faster: pictures past the limits are left
+  out without being read.
+- A picture VeroDotto cannot count no longer stops a document from converting.
+- A settings line naming a copy that is not installed no longer pauses the plugin.
+- When your rules ask before Claude reads a document, Claude reading its converted text or
+  a markdown copy next to it asks the same question, naming the original.
+- A converted document is never read without a question where Claude Code's own rules
+  would allow the cache but not the original.
+- A file in VeroDotto's cache that VeroDotto did not just hand to Claude asks before it
+  is read.
+- A cache location inside your project, or a relative one, is not used; the default is.
+- A converted file is used only when it is a regular file in the cache.
+- `/vero-dotto save` and the row's Save do nothing for a document your rules ask about.
+- A file in VeroDotto's cache asks before it is read under any spelling of its folder, and
+  also when this copy of VeroDotto is paused by its source check.
+- Searching, listing, editing or writing in VeroDotto's cache asks first.
+- A cache location elsewhere in the repository you work in is not used; the default is.
+- Without a home folder VeroDotto stops with a message instead of guessing a cache.
+- File names in permission questions and refusals are quoted, with hidden characters shown.
+- `/vero-dotto show` is shown to you only and no longer names the cache path; it does
+  nothing for a document your rules ask about.
+- When a hook, a rule or your answer turns down Claude reading a document, its converted
+  text and pictures stay closed to Claude too, until the document itself is read again.
+- Your organization's hooks for Read are recognised however their list of tools is
+  written (`Edit, Read`, `Read | Write`).
+- `/vero-dotto show`, `save`, `images`, `setup`, `clean` and `purge` run only when you
+  type them.
+- `/vero-dotto clean` and the daily clean-up delete only inside VeroDotto's own cache, and
+  never follow a link out of it.
+- Two conversions of the same document no longer remove each other's lock.
+- A file name with control characters no longer stops the row above the prompt from
+  showing.
+- `./uninstall.sh --purge` with no terminal to ask on keeps the cache unless `-y` is
+  given.
+- A button in the row above the prompt that cannot do its work says so in a toast, and
+  `/vero-dotto` answers in one line when it fails.
+
 ## 1.0.1 - 2026-10-20
 
 ### Changed

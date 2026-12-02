@@ -66,7 +66,7 @@ In the desktop app, where `/plugin` does not run: click **+** next to the prompt
 To check it took, type `/vero-dotto`: it says whether the converters are ready.
 
 **Only from VeroPlugins.** VeroDotto works only when installed from VeroPlugins. A copy
-installed from anywhere else pauses and shows, above the prompt, four buttons that move
+installed from anywhere else pauses and shows, above the prompt, the buttons that move
 it here: press them one after another, pressing Enter after each, then restart Claude
 Code. Your converters and converted documents stay where they are.
 
@@ -149,20 +149,44 @@ option off to keep the row for documents named in your prompt only; every conver
 counts in `/vero-dotto stats` either way. The row stays through your next two prompts, or
 two minutes, whichever is longer (**bandSeconds**); × closes it at once.
 
-**Claude is told once.** Each session starts with one short note asking Claude to open
-documents the normal way rather than unzipping or scripting them. If Claude does script
+**Claude is told once.** Your first message of each conversation carries one short note
+asking Claude to open documents the normal way rather than unzipping or scripting them. If Claude does script
 one anyway, the command still runs; Claude is simply reminded once. Nothing is ever
 blocked, and the original file is always available to Claude.
 
 **Save markdown next to original.** The button in the row saves the text as
-`spec.docx.md`, beside the original. That is the only file VeroDotto ever writes in your
-project, and only when you ask. If one exists already, you are asked first.
+`spec.docx.md`, beside the original. When the text links the document's pictures, they
+are saved too, in the folder `spec.docx.images` beside it, and the copy links them there.
+Those are the only files VeroDotto ever writes in your project, and only when you ask. If
+the copy or the folder exists already, you are asked first, and asked again if more is
+there by the time you answer; saving over them replaces the copy and the pictures of the
+same names, and leaves anything else in the folder as it is. The copy is made from the
+original as it is when you save, and only beside it: a folder whose original is gone,
+is a link or holds other bytes gets nothing. An original whose name holds `<`, `>`, `\`,
+`&`, `#`, `?`, `%`, a control character, a line separator, a direction mark or
+another invisible character, a space at either end or bytes that are not UTF-8 is saved as text only; one whose path holds a line break
+or a tab is not saved. One copy is saved once at a time: a second Save of it while the
+first runs says so, and a save stopped before it finished says that. Links and odd
+names already in the folder are refused; Save is not built to hold against someone else
+renaming or relinking the folder at the very moment it runs. The saved
+pictures are ordinary files of your project: a Read rule you wrote for the original does
+not cover `spec.docx.images/`.
+
+**Pictures, when Claude needs them.** Each picture of a document (`.docx` `.pptx` `.odt`
+`.odp` `.epub` `.xlsx` `.pdf`) is saved as a file in VeroDotto's cache and linked at its
+place in the text, and Claude opens a picture only when it needs one. Turn the **images**
+option off to leave pictures out of the text: the row then shows **+ images** for a
+document that has some - press it, or type `/vero-dotto images docs/spec.docx`, and that
+document is converted again with its pictures; your next message tells Claude so. PNG, JPEG,
+GIF and WebP pictures are kept (from a PDF, its JPEG pictures), up to 200 pictures and
+50 MB a document; the text names what was left out. Nothing is downloaded: a picture that
+is only a link to somewhere else stays out.
 
 **Your own copy wins.** A `<file>.md` beside a document, saved by VeroDotto or written by
-hand, is used instead of converting. Edit it to give Claude a better version than any
-converter could. If the original changes later, VeroDotto notices: Claude gets a fresh
-conversion, your copy is left as it is, and the row offers **Update spec.docx.md**, which
-replaces the copy after you confirm.
+hand, is used instead of converting; a symbolic link is not. Edit it to give Claude a
+better version than any converter could. If the original changes later, VeroDotto
+notices: Claude gets a fresh conversion, your copy is left as it is, and the row offers
+**Update spec.docx.md**, which replaces the copy after you confirm.
 
 ## Formats
 
@@ -183,7 +207,8 @@ replaces the copy after you confirm.
 
 A conversion that would save less than 10% keeps the original, and the row says so.
 "Large" means a sheet over 5,000 cells, or text estimated over 50,000 tokens. Files over
-100 MB are skipped and read as they are, with a notice the first time.
+100 MB are skipped and read as they are, with a notice the first time, and so is a
+document that would unpack to over 1 GB.
 
 ## Commands
 
@@ -194,7 +219,8 @@ A conversion that would save less than 10% keeps the original, and the row says 
 | `/vero-dotto on` | resume |
 | `/vero-dotto stats` | this session and all time: documents read as text, conversions, ≈ tokens saved, per format |
 | `/vero-dotto show <file>` | one file: sizes, estimate, what was lost, the first 40 lines of its text |
-| `/vero-dotto save <file>` | save the text next to the original (`--force` to overwrite) |
+| `/vero-dotto save <file>` | save the text next to the original, with its pictures when the text links them (`--force` to overwrite) |
+| `/vero-dotto images <file>` | read one document with its pictures, saved as files in the cache and linked from its text |
 | `/vero-dotto setup` | set up the converters now |
 | `/vero-dotto clean` | remove every converted document from the cache; the converters stay |
 | `/vero-dotto purge` | remove the whole cache, converters included |
@@ -216,6 +242,7 @@ In `/config`, under VeroDotto:
 | `cacheDays` | 10 | conversions unused this long are removed by the daily clean-up |
 | `cacheMaxMb` | 100 | past this size the least recently used conversions are removed |
 | `convertTimeoutSec` | 100 | a conversion that takes longer is stopped and the original is read |
+| `images` | on | on: every document's pictures are saved as files in the cache and linked from its text; off: pictures are only counted, and the row offers **+ images** for one document |
 
 ## Updating
 
@@ -258,7 +285,9 @@ claude plugin update vero-dotto@vero-plugins
   ```
 
   Uninstalling the plugin alone leaves `~/.cache/verodotto` behind; `/vero-dotto purge`
-  before uninstalling, or `--purge`, removes it too.
+  before uninstalling, or `--purge`, removes it too. Its running totals and a few
+  dates stay in a file whose name starts with `vero-dotto` under `plugins/store` in
+  Claude Code's configuration folder; delete that file to forget them.
 
 ## Good to know
 
@@ -266,6 +295,30 @@ claude plugin update vero-dotto@vero-plugins
 points), never inside your project. The same file under two names is converted once; a
 changed file is converted again. Conversions unused for 10 days are removed once a day,
 and the oldest go first past 100 MB. Nothing is sent anywhere: there is no telemetry.
+
+**Your permission rules still decide.** A document is read as text only where Claude Code
+would let Claude read the original: your rules, your PreToolUse hooks and the question
+Claude Code asks all judge the original file, by its own name. When one of them turns a
+document down, its converted text and pictures stay closed to Claude as well, until the
+document itself is read again.
+
+Word, Excel, PowerPoint, OpenDocument and EPUB files are the one difference, as Claude
+Code turns away a read of those before any check, so VeroDotto points the read at the
+converted file in its cache. For these formats your rules, the permission mode and the
+PreToolUse hooks in your user, project and local settings still judge the original. These
+see the converted file's path in the cache instead:
+
+- other plugins' hooks that run or check a tool;
+- PermissionRequest hooks, your own settings' included: one that decides by path answers
+  for the cache path;
+- the PreToolUse hooks of plugins loaded ahead of VeroDotto, such as a guard plugin your
+  organization installs for you;
+- your organization's managed PreToolUse hooks: where those check Claude's reads, these
+  formats are not converted at all.
+
+Answering a VeroDotto question with "don't ask again" may leave a rule in your settings
+that allows a path in the cache; it matters only once VeroDotto is uninstalled. An `@`
+mention is judged by your deny rules only, as in Claude Code itself.
 
 **The numbers are estimates.** A plugin cannot count tokens the way the model does, so
 every number is marked `≈`. The text is estimated at four characters a token (three for
@@ -278,12 +331,11 @@ counts the raw text inside it, so its number is a floor.
 - Files over 100 MB are skipped (`maxFileMb`).
 - Tables in `.rtf` files become plain text; `.doc` (Word 97) is not converted - save it as
   `.docx`.
-- What plain text cannot hold is lost: images, charts, diagrams, exact layout, formulas
-  (their values are kept). Claude is told what was lost and where the original is.
+- What plain text cannot hold is lost: images (unless linked as files, the default), charts, diagrams,
+  exact layout, formulas (their values are kept). Claude is told what was lost and where
+  the original is.
 - Only files Claude opens the normal way are converted; a search or a shell command sees
   the original file.
-- Where an organization manages Claude Code, the one-line note rides your first message
-  of the session instead of the system prompt.
 
 ## Requirements
 
