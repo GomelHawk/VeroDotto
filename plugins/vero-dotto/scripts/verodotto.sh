@@ -131,9 +131,8 @@ native_path() {
   if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi
 }
 
-is_windows() {
-  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; *) return 1 ;; esac
-}
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;; *) IS_WINDOWS="" ;; esac
+is_windows() { [ -n "$IS_WINDOWS" ]; }
 
 uv_sha() {
   case "$1" in
@@ -280,7 +279,11 @@ download_uv() {
 
 # --- status and setup ----------------------------------------------------------------
 
-json_field() { printf '%s' "$1" | grep -o "\"$2\":\"[^\"]*\"" | head -n 1 | sed 's/^[^:]*:"//; s/"$//'; }
+json_field() {
+  local re="\"$2\":\"([^\"]*)\""
+  [[ "$1" =~ $re ]] && printf '%s\n' "${BASH_REMATCH[1]}"
+  return 0
+}
 
 # A setup in progress (or the lock LOCK held): the lock exists and the process that took
 # it still runs. A session closed mid-setup takes its setup with it, and the next session
@@ -299,8 +302,22 @@ lock_is_fresh() {
   [ -z "$(find "$lock" -maxdepth 0 -mmin +"$LOCK_STALE_MIN" 2>/dev/null)" ]
 }
 
+# Whether the run that holds LOCK is gone: the pid it names is no running process and the
+# lock still names that pid afterwards. Read twice, because a run that gives the lock back
+# and ends between the read and the check would otherwise have the next holder's lock
+# taken from under it.
+lock_is_dead() {
+  local pid again
+  pid="$(head -n 1 "$1/pid" 2>/dev/null)"
+  [ -n "$pid" ] || return 1
+  case "$pid" in *[!0-9]*) return 0 ;; esac
+  kill -0 "$pid" 2>/dev/null && return 1
+  again="$(head -n 1 "$1/pid" 2>/dev/null)"
+  [ "$pid" = "$again" ]
+}
+
 # Take the lock LOCK (a folder: mkdir is atomic) for this run, writing its pid in it right
-# after. One whose run is gone (lock_is_fresh), or still without a pid 1 s on (its run
+# after. One whose run is gone (lock_is_dead), or still without a pid 1 s on (its run
 # was killed between the two), is taken over. A held one is waited for TRIES times 0.1 s;
 # 0 answers at once. Fails when it stays taken.
 lock_take() {
@@ -311,7 +328,7 @@ lock_take() {
       return 0
     fi
     if [ -s "$lock/pid" ]; then bare=0; else bare=$((bare + 1)); fi
-    if [ -d "$lock" ] && [ ! -L "$lock" ] && { [ "$bare" -gt 10 ] || { [ "$bare" -eq 0 ] && ! lock_is_fresh "$lock"; }; }; then
+    if [ -d "$lock" ] && [ ! -L "$lock" ] && { [ "$bare" -gt 10 ] || { [ "$bare" -eq 0 ] && lock_is_dead "$lock"; }; }; then
       rm -f "$lock/pid" "$lock"/sha.*; rmdir "$lock" 2>/dev/null && { bare=0; continue; }
     fi
     # a lock without its pid yet is waited for, whatever TRIES
@@ -498,7 +515,7 @@ tighten_cache() {
 }
 
 cmd_convert() {
-  local src="${1:-}" cells=5000 rows=20 tokens=50000 timeout=100 images="" uv sha key doc tmp abs status meta orig md
+  local src="${1:-}" cells=5000 rows=20 tokens=50000 timeout=100 images="" uv sha key doc tmp abs status meta orig="" md="" re
   [ -n "$src" ] || { say "usage: convert FILE"; exit 2; }
   shift
   while [ $# -gt 0 ]; do
@@ -541,8 +558,8 @@ cmd_convert() {
     printf '%s\n' "$sha" > "$doc/source.sha"
   fi
   meta="$(tr -d '\r\n' < "$doc/meta.json")"
-  orig="$(printf '%s' "$meta" | grep -o '"origTokens": *[0-9]*' | grep -o '[0-9]*$')"
-  md="$(printf '%s' "$meta" | grep -o '"mdTokens": *[0-9]*' | grep -o '[0-9]*$')"
+  re='"origTokens": *([0-9]+)'; [[ "$meta" =~ $re ]] && orig="${BASH_REMATCH[1]}"
+  re='"mdTokens": *([0-9]+)'; [[ "$meta" =~ $re ]] && md="${BASH_REMATCH[1]}"
   index_bump "$key" "$(( ${orig:-0} > ${md:-0} ? ${orig:-0} - ${md:-0} : 0 ))"
   printf '%s\t%s\n%s\n' "$(native_path "$doc")" "$status" "$meta"
 }

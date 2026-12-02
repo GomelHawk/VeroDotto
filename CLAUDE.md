@@ -242,7 +242,7 @@ read path's refuse or ask instead, below, and the command's answers `TOAST.error
   names relative to that real folder; a real folder whose path holds a line break or tab
   answers `refused: name`. One save of a copy at a time: `lock_take()` makes
   `save-<hash>.lock/` in the cache (the hash of the real folder and the copy's name, the
-  save's pid inside; one whose pid is gone is taken over, `lock_is_fresh()`), and a second
+  save's pid inside; one whose pid is gone is taken over, `lock_is_dead()`: the pid read twice, so a lock handed on meanwhile is left alone), and a second
   save of it meanwhile answers `busy` - `save()` says `another save of it is still
   running`. There the original must be a regular file, no link, whose checksum is the
   conversion's `source.sha` (hashed every time, no memo). `orig_sha()` opens it once, in a
