@@ -165,10 +165,9 @@ original as it is when you save, and only beside it: a folder whose original is 
 is a link or holds other bytes gets nothing. An original whose name holds `<`, `>`, `\`,
 `&`, `#`, `?`, `%`, a control character, a line separator, a direction mark or
 another invisible character, a space at either end or bytes that are not UTF-8 is saved as text only; one whose path holds a line break
-or a tab is not saved. One copy is saved once at a time: a second Save of it while the
-first runs says so, and a save stopped before it finished says that. Links and odd
-names already in the folder are refused; Save is not built to hold against someone else
-renaming or relinking the folder at the very moment it runs. The saved
+or a tab is not saved. Links and files of another kind already
+at those names are refused; Save is not built to hold against someone else changing the
+folder at the very moment it runs. The saved
 pictures are ordinary files of your project: a Read rule you wrote for the original does
 not cover `spec.docx.images/`.
 

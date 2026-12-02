@@ -93,10 +93,10 @@ marker, one-line JSON), `setup.lock/` (only while setting up; stale after 15 min
 its pictures; `source.sha` the checksum of the file it was made from, added to a cached
 conversion that lacks it when it is asked for again), `docs/.lock-<key>/` (only while a finished conversion is moved in: two
 conversions of one file at once take turns, and the second keeps the first's folder),
-`index.tsv` (key, last used, reads, tokens saved; read, changed and renamed under
-`tsv.lock/`, so parallel runs lose no count; `saves.tsv` gets one appended row per save,
-the last row of a copy counting), `save-<hash>.lock/`
-(only while a copy is saved: one per real folder and copy name),
+`index.tsv` (key, last used, reads, tokens saved; rewritten through a temporary file and
+a rename, so it is never half-written - conversions at the very same moment may count
+as one read; `saves.tsv` gets one appended row per save, the last row of a copy
+counting),
 `memo.tsv` (path+size+mtime → sha, so an unchanged file is not re-hashed). A path holding a
 line break or a tab is never written to a `.tsv` (`is_row_safe()`): such a file is hashed
 every time, and a copy at such a path is not saved. `DIR` has one spelling: on Git Bash it
@@ -236,65 +236,27 @@ read path's refuse or ask instead, below, and the command's answers `TOAST.error
   **Save** copies the conversion the row holds (`docDir`; `/vero-dotto save` converts
   with `--images` where a read would) to `<original>.md`, and its pictures - regular files
   named `image-NNN.<kind>` in its `images/`, never a link - into `<original>.images/`
-  beside it. Whoever can write in the original's folder can swap any name in it while Save
-  runs, so `verodotto.sh save` writes nothing by a path. It takes the conversion folder and
-  the copy's path only in full (an empty or relative one is refused), enters the copy's
-  folder once in its own process (`cd -P`, `CDPATH` unset) and from then on uses single
-  names relative to that real folder; a real folder whose path holds a line break or tab
-  answers `refused: name`. One save of a copy at a time: `lock_take()` makes
-  `save-<hash>.lock/` in the cache (the hash of the real folder and the copy's name, the
-  save's pid inside; one whose pid is gone is taken over, `lock_is_dead()`: the pid read twice, so a lock handed on meanwhile is left alone), and a second
-  save of it meanwhile answers `busy` - `save()` says `another save of it is still
-  running`. There the original must be a regular file, no link, whose checksum is the
-  conversion's `source.sha` (hashed every time, no memo). `orig_sha()` opens it once, in a
-  child: `exec 4<`, then `[ -f /dev/fd/4 ]`, and the descriptor's device and inode
-  (`node_of -L /dev/fd/4`) must be those of the name itself (`node_of`, no `-L`) - so a link
-  swapped in at any moment is refused, never hashed - and only then the descriptor is
-  hashed into `sha.<pid>` in the save's lock folder. A watcher kills that child after
-  `HASH_STEPS` (30 s), when the save is stopped, or - the save killed outright - on its
-  own, so a FIFO swapped in answers instead of hanging. One that is gone, a link, a FIFO
-  or a device answers `refused: original`, other bytes or a conversion with no
-  `source.sha` `stale`, and `save()` converts again once and saves that one (a second
-  `stale` is a failure). What exists is decided under the lock (`save_state()`), and
-  decided again right before the first write. Each file is created under a fresh temporary name (`save_tmpname()`: `.vd-save.` and 12 random hex
-  digits from `/dev/urandom`, `$RANDOM` without it), exclusively - `set -o noclobber` +
-  `exec 3>`, after `open_tmp()` passes over any name that exists, because noclobber opens
-  an existing FIFO, device or link to one without O_EXCL; the name is held (`SAVE_TMP`)
-  from before the open - written through that descriptor (`cat`, `relink()`) with the
-  caller's umask (no chmod by name), and renamed onto its name by `place()`: GNU `mv -T`
-  (Linux, Git Bash) or BSD `mv -h` (macOS), since a plain `mv` moves into the folder a link
-  at the name points to. A folder at the name is looked for right before each rename, and
-  after it `placed()` checks the name is a regular file, no link, with the device and inode
-  the descriptor had: anything else - a temporary name swapped for a link or another file,
-  a folder planted at the name in between (BSD `mv -h` then moves the temporary file into
-  it, where it stays: the save never reaches below the folder) - answers `failed`, and no
-  row is written. Pictures first, by a child process (`save_pictures()`) the save waits
-  for: `<original>.images` is made only after the original is checked (a caller's umask
-  that masks any of the owner's bits answers `refused: umask`, only when that folder is to
-  be made), entered the same way and taken only when `pwd -P` is the copy's folder's real
-  path plus its name (both taken by `capture()`, which keeps a trailing line break); the
-  copy last. A copy's name that is a link, a FIFO or a folder refuses before anything is
-  written, a hard link is replaced; a `.images` that is a link
-  or no folder refuses, a folder at a picture's name refuses, a link there is replaced.
-  Nothing else in either folder is written, moved or deleted. A save that fails after some
-  pictures were placed answers `failed` and keeps them; pictures of an earlier save beyond
-  the new set are left as they are, as is everything else. INT, TERM and HUP only set
-  `STOPPED`; the save ends at its next step - after the command running then (one
-  picture's `cat`, `relink()`'s `awk`) - with `failed`: the child is sent TERM and waited
-  for, and each process removes the temporary name it holds from the folder it was made in
-  (`drop_tmp()`, `save_exit()` also gives the lock back). Once the copy is in place the
-  answer is `saved` whatever arrives. The child checks before each picture that the save
-  still runs (`kill -0 $$`), so a save killed outright (SIGKILL) leaves its child to finish
-  at most the picture it is writing. Such a save can leave one regular file per folder,
-  which a later save removes (`sweep_tmp()`: regular files of this user, no link, exactly
-  the generated pattern, older than `SWEEP_MIN` 10 minutes, no recursion), and its lock,
-  which the next save of that copy takes over (one killed between its `mkdir` and the
-  pid's write leaves a lock without a pid: `lock_take()` takes it over once nothing has
-  touched it for over a minute, `lock_is_bare()` - by age, never by how often it was
-  seen without one, because every lock is without its pid for a moment when taken and
-  when given back).
-  INT, TERM and HUP are caught from the script's first line for `save`. When the script
-  says nothing (killed, timed out) `save()` says `stopped before it finished`.
+  beside it. `verodotto.sh save` takes the conversion folder and the copy's path only in
+  full (an empty or relative one is refused). The original must be beside the copy as a
+  regular file, no link, whose checksum is the conversion's `source.sha` (hashed every
+  time, no memo): one that is gone, a link, a FIFO or a device answers `refused:
+  original`, other bytes or a conversion with no `source.sha` `stale`, and `save()`
+  converts again once and saves that one (a second `stale` is a failure). A copy's name
+  that is a link, a FIFO or a folder refuses before anything is written; a `.images` that
+  is a link or no folder refuses, and so does a folder at a picture's name. What exists is
+  asked about (`exists md|images|both`) unless confirmed. Each file is written by `put()`:
+  into `.vd-save.<pid>` in the folder it belongs to (made new, `noclobber`), with the
+  caller's umask, then renamed onto its name; a link or hard link at a picture's name is
+  replaced, never written through. `<original>.images` is made only after those checks (a
+  caller's umask that masks any of the owner's bits answers `refused: umask`, only when
+  that folder is to be made). Pictures first, the copy last - its text with the links
+  rewritten is made in the cache first (`save.<pid>.md`), so a failure leaves no
+  half-written copy. A save that fails after some pictures were placed answers `failed`
+  and keeps them; pictures of an earlier save beyond the new set are left as they are, as
+  is everything else. Save guards against what is in the folder when it runs - links,
+  odd names, files of another kind - not against someone changing the folder at that very
+  moment. When the script says nothing (a timeout) `save()` says `stopped before it
+  finished`.
   Every link to a copied picture (`](<prefix>/name)` or `](<<prefix>/name>)`, the prefix
   spelt as convert wrote it, `native_path`) is rewritten by literal matching in awk
   (`relink()`: each line split once at every `](` and each part looked at once, so a line
@@ -618,16 +580,6 @@ Bash without the note (8). The Bash nudge ships in 1.0 by the owner's decision.
   by is taken in with `capture VAR cmd …` (the output plus a sentinel, less exactly one
   line break, set with `printf -v`), or cut with `${p##*/}` / `${p%/}`; `dirname` and
   `basename` get `--`.
-- **bash runs a trap only after the foreground command ends**: a TERM to a shell waiting
-  for a `( … )` subshell is held until that subshell is done, and a KILL leaves it running.
-  Save therefore works in the script's own process, starts its one child with `&` and
-  waits with `wait` (which a trapped signal interrupts), and its traps only set a flag.
-- **bash's `cd -P` and `pwd -P` work from the path text bash holds, not from `getcwd`**:
-  after the shell's folder is renamed and a link put at its old name, `pwd -P` names the
-  link's side. Save's path checks hold for links and names that are in the folder when it
-  starts; a folder renamed or relinked by someone else while the save runs is outside what
-  Save guards against (the README says so), and so is a hostile environment
-  (`VERODOTTO_DIR`, `BASH_ENV`).
 - **`sha256sum` and `shasum` prefix their line with `\\` when the file name holds a backslash**,
   which every Windows path does, so `sha256_file()` drops a leading backslash from the
   hash; the uv download's checksum check failed on the Windows runner with

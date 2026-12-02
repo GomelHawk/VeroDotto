@@ -950,8 +950,8 @@ async function save($: EngineInterface, cfg: Config, item: BandDraft, confirmed:
   }))
   if (!saved) {
     $.ui.toast(`VeroDotto could not save ${baseName(dest)}`)
-    // no answer: the script was stopped (a timeout, a signal) before it said anything
-    const reason = said === '' ? 'stopped before it finished' : said === 'busy' ? 'another save of it is still running - try again in a moment' : said
+    // no answer: the script was stopped (a timeout) before it said anything
+    const reason = said === '' ? 'stopped before it finished' : said
     return `Could not save ${baseName(dest)}: ${reason}`
   }
   const count = Number(saved[1] ?? 0)

@@ -2643,13 +2643,11 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(seen.ran.filter(argv => argv[2] === 'save').map(argv => argv.slice(4))).toEqual([[`${spaced}.md`, '--force'], [`${spaced}.md`, '--force']])
     })
 
-    test('a save that says nothing was stopped; a second save of the same copy is busy: each says so', async ($, on) => {
+    test('a save that says nothing was stopped, and says so', async ($, on) => {
       const world: World = { save: '' }
       fakeWorld(on, world)
       await start($)
       expect((await run($, 'save docs/spec.docx')).text).toBe('Could not save spec.docx.md: stopped before it finished')
-      world.save = 'busy'
-      expect((await run($, 'save docs/spec.docx')).text).toBe('Could not save spec.docx.md: another save of it is still running - try again in a moment')
     })
 
     test('/vero-dotto purge removes the cache', async ($, on) => {

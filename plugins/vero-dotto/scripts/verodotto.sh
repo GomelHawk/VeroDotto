@@ -26,9 +26,6 @@ unset CDPATH
 # next to an original is made with the caller's own umask (cmd_save).
 CALLER_UMASK="$(umask)"
 umask 077
-# A save ends at its own steps when INT, TERM or HUP arrives (cmd_save), from the start.
-STOPPED=""
-[ "${1:-}" != save ] || trap 'STOPPED=1' INT TERM HUP
 
 # The pinned uv: release and the SHA-256 of each archive, values this script ships - never
 # the .sha256 file next to the download.
@@ -302,53 +299,6 @@ lock_is_fresh() {
   [ -z "$(find "$lock" -maxdepth 0 -mmin +"$LOCK_STALE_MIN" 2>/dev/null)" ]
 }
 
-# Whether the run that holds LOCK is gone: the pid it names is no running process and the
-# lock still names that pid afterwards. Read twice, because a run that gives the lock back
-# and ends between the read and the check would otherwise have the next holder's lock
-# taken from under it.
-lock_is_dead() {
-  local pid again
-  pid="$(head -n 1 "$1/pid" 2>/dev/null)"
-  [ -n "$pid" ] || return 1
-  case "$pid" in *[!0-9]*) return 0 ;; esac
-  kill -0 "$pid" 2>/dev/null && return 1
-  again="$(head -n 1 "$1/pid" 2>/dev/null)"
-  [ "$pid" = "$again" ]
-}
-
-# A lock with no pid in it that nothing has touched for over BARE_STALE_MIN minutes: its
-# run was killed between making it and writing the pid. Age, never a count of looks: a
-# lock is without its pid for a moment each time it is taken and each time it is given
-# back, and under load a waiter can see only those moments.
-BARE_STALE_MIN=1
-lock_is_bare() { [ ! -s "$1/pid" ] && [ -n "$(find "$1" -maxdepth 0 -mmin +"$BARE_STALE_MIN" 2>/dev/null)" ]; }
-
-# Take the lock LOCK (a folder: mkdir is atomic) for this run, writing its pid in it right
-# after. One whose run is gone (lock_is_dead) or that was left without a pid (lock_is_bare)
-# is taken over. A held one is waited for TRIES times 0.1 s; 0 answers at once. Fails when
-# it stays taken.
-lock_take() {
-  local lock="$1" tries="$2" i=0
-  while :; do
-    if mkdir "$lock" 2>/dev/null; then
-      printf '%s\n' "$$" > "$lock/pid"
-      return 0
-    fi
-    if [ -d "$lock" ] && [ ! -L "$lock" ] && { lock_is_dead "$lock" || lock_is_bare "$lock"; }; then
-      rm -f "$lock/pid" "$lock"/sha.*; rmdir "$lock" 2>/dev/null && continue
-    fi
-    [ "$i" -lt "$tries" ] || return 1
-    sleep 0.1; i=$((i + 1))
-  done
-}
-lock_drop() { rm -f "$1/pid" "$1"/sha.*; rmdir "$1" 2>/dev/null; return 0; }
-
-# index.tsv is rewritten whole (read, change, rename): one run at a time, or a count
-# another run added meanwhile is lost. A lock held longer than 30 s is ignored.
-TSV_LOCK_TRIES=300
-tsv_lock() { lock_take "$DIR/tsv.lock" "$TSV_LOCK_TRIES" && TSV_LOCKED=1; return 0; }
-tsv_unlock() { [ -z "${TSV_LOCKED:-}" ] || lock_drop "$DIR/tsv.lock"; TSV_LOCKED=""; }
-
 # ready: the marker matches this plugin's converters and its uv is still there.
 cmd_status() {
   local ready uv src
@@ -438,14 +388,12 @@ memo_lookup() {
 index_bump() {
   local key="$1" saved="$2" now tmp
   now="$(date +%s)"; tmp="$DIR/index.tsv.$$"
-  tsv_lock
   touch "$DIR/index.tsv"
   VD_K="$key" VD_T="$now" VD_S="$saved" awk -F'\t' -v OFS='\t' '
     BEGIN { k = ENVIRON["VD_K"]; t = ENVIRON["VD_T"]; s = ENVIRON["VD_S"] }
     $1 == k { $2 = t; $3 = $3 + 1; $4 = $4 + s; found = 1 }
     { print }
     END { if (!found) print k, t, 1, s }' "$DIR/index.tsv" > "$tmp" && mv -f "$tmp" "$DIR/index.tsv"
-  tsv_unlock
 }
 
 # A file as this script names it: a POSIX path (Git Bash's on Windows), made absolute.
@@ -570,145 +518,20 @@ cmd_convert() {
 
 # --- save, sizes, clean, purge -------------------------------------------------------
 
-# A conversion with pictures is saved with them: each picture file into ORIGINAL.images/
-# beside the copy, and each link to it in the copy made relative to that folder.
+# Save writes ORIGINAL.md beside the original and, when the conversion has pictures, each
+# picture into ORIGINAL.images/ beside it, the copy's links pointing there. Nothing else
+# is written, moved or deleted.
 #
-# Whoever can write in the original's folder can swap any name in it while Save runs, so
-# nothing is written by a path. The script enters the copy's folder (cd -P) and works
-# there by single names only: the working directory is the real folder and stays it; one
-# whose real path holds a line break or a tab is refused. One save of a copy at a time: a
-# lock in the cache, named by the real folder and the copy's name; a second answers
-# `busy`. The original is opened once (orig_sha) and must be a regular file that is the
-# very file under its name there, no link, whose checksum is the conversion's source.sha
-# - that ties the folder to the document converted; a missing one answers `refused:
-# original`, a different one `stale`. What exists is decided, and decided again right
-# before the first write. Each file is created under a fresh random temporary name
-# (save_tmpname), exclusively (noclobber; a name already taken is never opened), written
-# through the descriptor that created it, with the caller's umask, renamed onto its name
-# (place: a link there is replaced, never followed; a folder there refuses) and then
-# checked to be the file written (placed). Pictures first, by a child process in
-# ORIGINAL.images/ (made with the caller's umask, entered the same way and its real path
-# checked), the copy last. Nothing else is written, moved or deleted. INT, TERM or HUP
-# stops the save at its next step: the child is stopped and waited for, the temporary
-# name held is removed from the folder it was made in, and the answer is `failed` - or
-# `saved` once the copy is in place. Leftovers of a save killed outright (SIGKILL) are
-# removed by a later save (sweep_tmp).
+# The copy belongs beside the document it was made from: the original must be there as a
+# regular file, no link, with the checksum the conversion recorded (source.sha); a missing
+# one answers `refused: original`, a changed one `stale`. A link at the copy's name or at
+# the pictures folder is refused, never written through. Each file is written under a
+# temporary name in the folder it belongs to and renamed onto its name, with the caller's
+# umask, so a failure leaves no half-written copy.
 #
 # DEST is overwritten only as far as the caller confirmed: --force alone is everything,
 # --force md|images|both what the person was asked about; anything else that exists
 # answers `exists md|images|both` and nothing is written.
-SAVE_TMP=""
-SAVE_LOCK=""
-CHILD_PID=""
-ORIG_SHA=""
-SWEEP_MIN=10
-# How long the original may take to open and hash, in steps of 0.05 s: a FIFO put at its
-# name blocks the open until something writes to it.
-HASH_STEPS=600
-# A temporary name: .vd-save. and 12 random hex digits, one path component.
-save_tmpname() { local h; h="$(od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -dc '0-9a-f')"; [ ${#h} -eq 12 ] || h="$(printf '%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM")"; printf '.vd-save.%s\n' "$h"; }
-is_tmpname() { case "$1" in .vd-save.[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) return 0 ;; esac; return 1; }
-
-# A new file under a temporary name in the working directory, open as descriptor 3. A name
-# that exists is passed over: noclobber opens a missing name with O_EXCL, but an existing
-# FIFO, device or link to one without it, so such a name is never handed to it. The name
-# is held (SAVE_TMP) from before the open, so a stop right after it removes the file.
-open_tmp() {
-  local i=0 name
-  while [ "$i" -lt 5 ]; do
-    i=$((i + 1))
-    name="$(save_tmpname)"
-    is_tmpname "$name" || continue
-    [ -e "./$name" ] || [ -L "./$name" ] && continue
-    SAVE_TMP="$name"
-    { exec 3> "./$name"; } 2>/dev/null && return 0
-    SAVE_TMP=""
-  done
-  return 1
-}
-
-# The temporary name this process holds, removed from the folder it was made in.
-drop_tmp() {
-  exec 3>&- 2>/dev/null
-  [ -z "$SAVE_TMP" ] || rm -f -- "./$SAVE_TMP"
-  SAVE_TMP=""
-}
-
-# Rename the temporary name onto NAME in the working directory. A link at NAME is replaced,
-# never followed into a folder it may name (plain mv moves into one): GNU mv (Linux, Git
-# Bash) with -T, which also refuses a folder there; BSD mv (macOS) with -h, which moves
-# into a real folder there - the caller checks for one right before, and placed() after.
-place() {
-  if mv --version >/dev/null 2>&1; then mv -fT -- "./$SAVE_TMP" "./$1"; else mv -fh -- "./$SAVE_TMP" "./$1"; fi \
-    || return 1
-  SAVE_TMP=""
-}
-
-# A file's device and inode, DEV:INO - of what PATH names itself, or with -L of what it
-# leads to (/dev/fd/N: the file open as descriptor N). Nothing where stat cannot tell.
-node_of() {
-  local follow=""
-  [ "$1" = -L ] && { follow=-L; shift; }
-  if stat -c %i / >/dev/null 2>&1; then stat ${follow:+"$follow"} -c '%d:%i' -- "$1" 2>/dev/null
-  else stat ${follow:+"$follow"} -f '%d:%i' -- "$1" 2>/dev/null; fi
-}
-
-# Whether NAME in the working directory is the file written under the temporary name: a
-# regular file, no link, and - where stat tells (ID, from node_of) - that very file.
-placed() {
-  [ -f "./$1" ] && [ ! -L "./$1" ] || return 1
-  [ -z "$2" ] || [ "$(node_of "./$1")" = "$2" ]
-}
-
-sha256_stdin() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1
-  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 | cut -d' ' -f1
-  else return 1; fi
-}
-
-# ORIG_SHA= the SHA-256 of the original NAME in the working directory, opened once: hashed
-# from that descriptor, only when what was opened is a regular file and - where stat
-# tells - the very file under NAME, which is no link. Empty otherwise. The open and the
-# hash run in a child, written to the save's lock folder; a watcher kills it after
-# HASH_STEPS (a FIFO swapped in would block the open for good), when the save stops it,
-# or - should the save be killed outright - by itself.
-orig_sha() {
-  local out="$SAVE_LOCK/sha.$$"
-  ORIG_SHA=""
-  (
-    (
-      exec 4< "./$1" || exit 1
-      [ -f /dev/fd/4 ] && [ ! -L "./$1" ] || exit 1
-      opened="$(node_of -L /dev/fd/4)"
-      if [ -n "$opened" ]; then [ "$opened" = "$(node_of "./$1")" ] || exit 1; fi
-      sha256_stdin <&4 > "$out"
-    ) 2>/dev/null &
-    pid=$! i=0
-    trap 'kill -KILL "$pid" 2>/dev/null; exit 1' TERM
-    while kill -0 "$pid" 2>/dev/null; do
-      [ "$i" -lt "$HASH_STEPS" ] || { kill -KILL "$pid" 2>/dev/null; exit 1; }
-      sleep 0.05; i=$((i + 1))
-    done
-    wait "$pid"
-  ) &
-  CHILD_PID=$!
-  wait_child "$CHILD_PID" && ORIG_SHA="$(head -n 1 "$out" 2>/dev/null)"
-  CHILD_PID=""
-  rm -f "$out"
-}
-
-# Temporary files of saves killed outright, in the working directory: regular files, no
-# link, of this user, under exactly the name save_tmpname makes, older than SWEEP_MIN
-# minutes so a save running beside this one keeps its own. Nothing else, nothing below.
-sweep_tmp() {
-  local f
-  for f in ./.vd-save.*; do
-    is_tmpname "${f#./}" && [ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || continue
-    [ -n "$(find "$f" -maxdepth 0 -mmin +"$SWEEP_MIN" 2>/dev/null)" ] || continue
-    rm -f -- "$f" || return 1
-  done
-  return 0
-}
 
 # Whether what exists (md, images, both) is covered by what was confirmed.
 is_confirmed() {
@@ -716,85 +539,18 @@ is_confirmed() {
   [ "$1" = "$2" ]
 }
 
-# What of the copy and its pictures is there (cmd_save's name, folder, names, confirmed),
-# in the working directory: 0 when nothing is or what is was confirmed; 2 after
-# `exists md|images|both`; 1 after a refusal - a copy's name that is a link or no file, a
-# pictures folder that is a link or no folder, or a folder at a picture's name.
-save_state() {
-  local had="" n
-  [ -L "./$name" ] && { echo "refused: symlink"; return 1; }
-  [ ! -e "./$name" ] || [ -f "./$name" ] || { echo "refused: not a file"; return 1; }
-  [ -e "./$name" ] && had=md
-  if [ -n "$names" ]; then
-    [ -L "./$folder" ] && { echo "refused: symlink"; return 1; }
-    [ ! -e "./$folder" ] || [ -d "./$folder" ] || { echo "refused: not a folder"; return 1; }
-    for n in $names; do
-      [ -d "./$folder/$n" ] && [ ! -L "./$folder/$n" ] && { echo "refused: not a file"; return 1; }
-    done
-    if [ -e "./$folder" ]; then had="${had:+both}"; had="${had:-images}"; fi
-  fi
-  if [ -n "$had" ] && ! is_confirmed "$had" "$confirmed"; then echo "exists $had"; return 2; fi
-  return 0
-}
-
-# A signal marks the save stopped (STOPPED); it ends at the next of these.
-stop_point() { [ -z "$STOPPED" ] || { echo "failed"; exit 1; }; }
-
-# The pictures, run as a child process of the save: it enters ORIGINAL.images/ (its real
-# path checked) and writes each picture there. Exits 1 after printing its answer, 3 when
-# stopped by a signal or when the save that started it is gone.
-save_pictures() {
-  local now id n
-  trap drop_tmp EXIT
-  trap 'STOPPED=1' INT TERM HUP
-  cd -P -- "./$folder" 2>/dev/null || { echo "failed"; exit 1; }
-  capture now pwd -P && [ "$now" = "${here%/}/$folder" ] || { echo "refused: symlink"; exit 1; }
-  sweep_tmp || { echo "failed"; exit 1; }
-  for n in $names; do
-    # $$ is the save itself
-    [ -z "$STOPPED" ] && kill -0 "$$" 2>/dev/null || exit 3
-    open_tmp || { echo "failed"; exit 1; }
-    cat -- "$doc/images/$n" >&3 || { echo "failed"; exit 1; }
-    id="$(node_of -L /dev/fd/3)"
-    exec 3>&-
-    [ -z "$STOPPED" ] || exit 3
-    [ -d "./$n" ] && [ ! -L "./$n" ] && { echo "refused: not a file"; exit 1; }
-    place "$n" && placed "$n" "$id" || { echo "failed"; exit 1; }
-  done
-  exit 0
-}
-
-# Wait for the child PID with `wait`, which a signal interrupts: one meanwhile (STOPPED)
-# sends the child TERM, and it is waited for. Its exit status; 3 when the save was stopped.
-wait_child() {
-  local rc
-  while :; do
-    wait "$1"; rc=$?
-    kill -0 "$1" 2>/dev/null || break
-    [ -n "$STOPPED" ] || continue
-    kill -TERM "$1" 2>/dev/null
-    while kill -0 "$1" 2>/dev/null; do wait "$1"; done
-    break
-  done
-  [ -z "$STOPPED" ] || rc=3
-  return "$rc"
-}
-
-# However the save ends: its child stopped and waited for, the temporary name removed,
-# the lock given back.
-save_exit() {
-  if [ -n "$CHILD_PID" ]; then
-    kill -TERM "$CHILD_PID" 2>/dev/null
-    while kill -0 "$CHILD_PID" 2>/dev/null; do wait "$CHILD_PID"; done
-  fi
-  drop_tmp
-  [ -z "$SAVE_LOCK" ] || lock_drop "$SAVE_LOCK"
+# The file SRC written as NAME in the folder DIR: into a new temporary file there, renamed
+# onto NAME. A link under either name is removed, never written through.
+put() {
+  local src="$1" tmp="$2/.vd-save.$$" to="$2/$3"
+  rm -f -- "$tmp"
+  ( set -o noclobber; cat -- "$src" > "$tmp" ) 2>/dev/null || { rm -f -- "$tmp"; return 1; }
+  [ ! -L "$to" ] || rm -f -- "$to"
+  mv -f -- "$tmp" "$to" || { rm -f -- "$tmp"; return 1; }
 }
 
 cmd_save() {
-  local doc="${1:-}" dest="${2:-}" confirmed="" key names="" n f made="" name orig folder dirpart here id from lock rc
-  trap 'STOPPED=1' INT TERM HUP
-  trap save_exit EXIT
+  local doc="${1:-}" dest="${2:-}" confirmed="" key names="" n f made="" name orig folder dir had="" from linked
   if [ "${3:-}" = --force ]; then
     confirmed="${4:-all}"
     case "$confirmed" in md|images|both|all) ;; *) say "usage: save DOCDIR DEST [--force [md|images|both]]"; exit 2 ;; esac
@@ -810,11 +566,11 @@ cmd_save() {
   key="${doc#"$DIR/docs/"}"
   case "$key" in ""|*/*|.*) echo "refused: not a conversion"; exit 1 ;; esac
   is_doc "$key" || { echo "refused: not a conversion"; exit 1; }
-  name="${dest##*/}"; orig="${name%.md}"
+  name="${dest##*/}"; orig="${name%.md}"; dir="${dest%/*}"; dir="${dir:-/}"
   case "$name" in ?*.md) ;; *) echo "refused: not a .md path"; exit 1 ;; esac
   # a path a row of saves.tsv cannot hold is not saved
   is_row_safe "$dest" || { echo "refused: name"; exit 1; }
-  capture dirpart dirname -- "$dest" || { echo "failed"; exit 1; }
+  [ -d "$dir" ] || { echo "refused: no such folder"; exit 1; }
   # the conversion's own pictures: regular files under the names convert.py makes
   if [ -d "$doc/images" ] && [ ! -L "$doc/images" ]; then
     for f in "$doc"/images/image-[0-9][0-9][0-9].*; do
@@ -830,57 +586,44 @@ cmd_save() {
   # as its bytes are (has_hidden) is refused
   if [ -n "$names" ]; then
     case "$orig" in *[[:cntrl:]\<\>\\\&\#\?%]*|" "*|*" ") echo "refused: name"; exit 1 ;; esac
-    is_utf8 "$orig" && ! has_hidden "$orig" || { stop_point; echo "refused: name"; exit 1; }
+    is_utf8 "$orig" && ! has_hidden "$orig" || { echo "refused: name"; exit 1; }
   fi
   # what the conversion was made from; without the record it cannot be tied to the original
   [ -f "$doc/source.sha" ] && [ ! -L "$doc/source.sha" ] && made="$(head -n 1 "$doc/source.sha")"
-  [ -n "$made" ] || { stop_point; echo stale; return 0; }
-  cd -P -- "$dirpart" 2>/dev/null || { echo "refused: no such folder"; exit 1; }
-  capture here pwd -P || { echo "failed"; exit 1; }
-  # the real folder is compared by its path below
-  is_row_safe "$here" || { echo "refused: name"; exit 1; }
-  lock="$DIR/save-$(sha256_text "${here%/}/$name" | cut -c1-32).lock"
-  # (a stop meanwhile may have cut its mkdir short)
-  lock_take "$lock" 0 || { stop_point; echo "busy"; exit 1; }
-  SAVE_LOCK="$lock"
-  stop_point
-  orig_sha "$orig"
-  stop_point
-  [ -n "$ORIG_SHA" ] || { echo "refused: original"; exit 1; }
-  [ "$ORIG_SHA" = "$made" ] || { echo stale; exit 0; }
-  save_state; rc=$?
-  case "$rc" in 0) ;; 2) exit 0 ;; *) exit 1 ;; esac
-  stop_point
-  set -o noclobber
-  umask "$CALLER_UMASK"
-  sweep_tmp || { echo "failed"; exit 1; }
-  # anything that appeared meanwhile is asked about, before the first write
-  save_state; rc=$?
-  case "$rc" in 0) ;; 2) exit 0 ;; *) exit 1 ;; esac
+  [ -n "$made" ] || { echo stale; return 0; }
+  [ -f "$dir/$orig" ] && [ ! -L "$dir/$orig" ] || { echo "refused: original"; exit 1; }
+  [ "$(sha256_file "$dir/$orig")" = "$made" ] || { echo stale; return 0; }
+  # what is there already
+  [ -L "$dest" ] && { echo "refused: symlink"; exit 1; }
+  [ ! -e "$dest" ] || [ -f "$dest" ] || { echo "refused: not a file"; exit 1; }
+  [ -e "$dest" ] && had=md
   if [ -n "$names" ]; then
-    if [ ! -d "./$folder" ]; then
+    [ -L "$dir/$folder" ] && { echo "refused: symlink"; exit 1; }
+    [ ! -e "$dir/$folder" ] || [ -d "$dir/$folder" ] || { echo "refused: not a folder"; exit 1; }
+    for n in $names; do
+      [ -d "$dir/$folder/$n" ] && [ ! -L "$dir/$folder/$n" ] && { echo "refused: not a file"; exit 1; }
+    done
+    if [ -e "$dir/$folder" ]; then had="${had:+both}"; had="${had:-images}"; fi
+  fi
+  if [ -n "$had" ] && ! is_confirmed "$had" "$confirmed"; then echo "exists $had"; return 0; fi
+  umask "$CALLER_UMASK"
+  linked="$doc/doc.md"
+  if [ -n "$names" ]; then
+    if [ ! -d "$dir/$folder" ]; then
       # a folder the caller's umask would make unusable to its owner is never created
       [ $(( 0$CALLER_UMASK & 0700 )) -eq 0 ] || { echo "refused: umask"; exit 1; }
-      mkdir -- "./$folder" 2>/dev/null || [ -d "./$folder" ] || { echo "failed"; exit 1; }
+      mkdir -- "$dir/$folder" 2>/dev/null || { echo "failed"; exit 1; }
     fi
-    stop_point
-    save_pictures &
-    CHILD_PID=$!
-    wait_child "$CHILD_PID"; rc=$?
-    CHILD_PID=""
-    case "$rc" in 0) ;; 1) exit 1 ;; *) echo "failed"; exit 1 ;; esac
+    for n in $names; do
+      put "$doc/images/$n" "$dir/$folder" "$n" || { echo "failed"; exit 1; }
+    done
+    # the copy's text, its links pointing into the folder: made in the cache first
+    capture from native_path "$DIR/docs/$key" || { echo "failed"; exit 1; }
+    linked="$DIR/save.$$.md"
+    ( umask 077; relink "$from/images" "$folder" "$names" < "$doc/doc.md" > "$linked" ) || { rm -f -- "$linked"; echo "failed"; exit 1; }
   fi
-  stop_point
-  open_tmp || { echo "failed"; exit 1; }
-  capture from native_path "$DIR/docs/$key" || { echo "failed"; exit 1; }
-  relink "$from/images" "$folder" "$names" < "$doc/doc.md" >&3 || { echo "failed"; exit 1; }
-  id="$(node_of -L /dev/fd/3)"
-  exec 3>&-
-  stop_point
-  [ -d "./$name" ] && [ ! -L "./$name" ] && { echo "refused: not a file"; exit 1; }
-  place "$name" && placed "$name" "$id" || { echo "failed"; exit 1; }
-  # the copy is in place: that is the answer, whatever arrives now
-  set +o noclobber
+  put "$linked" "$dir" "$name" || { [ "$linked" = "$doc/doc.md" ] || rm -f -- "$linked"; echo "failed"; exit 1; }
+  [ "$linked" = "$doc/doc.md" ] || rm -f -- "$linked"
   umask 077
   record_save "$dest" "$made"
   set -- $names
@@ -988,12 +731,10 @@ remove_doc() {
 tidy_index() {
   local tmp="$DIR/index.tsv.$$"
   [ -f "$DIR/index.tsv" ] || return 0
-  tsv_lock
   while IFS="$(printf '\t')" read -r key rest; do
     [ -d "$DIR/docs/$key" ] && printf '%s\t%s\n' "$key" "$rest"
   done < "$DIR/index.tsv" > "$tmp"
   mv -f "$tmp" "$DIR/index.tsv"
-  tsv_unlock
 }
 
 # No options: every conversion, now. --days/--max-mb: those unused for DAYS, then the
