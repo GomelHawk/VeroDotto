@@ -93,8 +93,9 @@ marker, one-line JSON), `setup.lock/` (only while setting up; stale after 15 min
 its pictures; `source.sha` the checksum of the file it was made from, added to a cached
 conversion that lacks it when it is asked for again), `docs/.lock-<key>/` (only while a finished conversion is moved in: two
 conversions of one file at once take turns, and the second keeps the first's folder),
-`index.tsv` (key, last used, reads, tokens saved; `index.tsv` and `saves.tsv` are read,
-changed and renamed under `tsv.lock/`, so parallel runs lose no row), `save-<hash>.lock/`
+`index.tsv` (key, last used, reads, tokens saved; read, changed and renamed under
+`tsv.lock/`, so parallel runs lose no count; `saves.tsv` gets one appended row per save,
+the last row of a copy counting), `save-<hash>.lock/`
 (only while a copy is saved: one per real folder and copy name),
 `memo.tsv` (path+size+mtime → sha, so an unchanged file is not re-hashed). A path holding a
 line break or a tab is never written to a `.tsv` (`is_row_safe()`): such a file is hashed
@@ -288,8 +289,10 @@ read path's refuse or ask instead, below, and the command's answers `TOAST.error
   which a later save removes (`sweep_tmp()`: regular files of this user, no link, exactly
   the generated pattern, older than `SWEEP_MIN` 10 minutes, no recursion), and its lock,
   which the next save of that copy takes over (one killed between its `mkdir` and the
-  pid's write leaves a lock without a pid: `lock_take()` waits 1 s for one, then takes
-  it over).
+  pid's write leaves a lock without a pid: `lock_take()` takes it over once nothing has
+  touched it for over a minute, `lock_is_bare()` - by age, never by how often it was
+  seen without one, because every lock is without its pid for a moment when taken and
+  when given back).
   INT, TERM and HUP are caught from the script's first line for `save`. When the script
   says nothing (killed, timed out) `save()` says `stopped before it finished`.
   Every link to a copied picture (`](<prefix>/name)` or `](<<prefix>/name>)`, the prefix

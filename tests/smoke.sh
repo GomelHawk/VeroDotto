@@ -817,8 +817,8 @@ for name in $'nbsp\xc2\xa0x.docx' $'nnbsp\xe2\x80\xafx.docx' $'dash\xe2\x80\x94x
   is "ordinary text keeps its pictures under LC_ALL=C: [$name]" "$(LC_ALL=C bash "$VD" save "$dir_p" "$DOCS/$name.md")" "saved 2"
 done
 
-# Many saves at once: saves.tsv and index.tsv are rewritten one run at a time, so none of
-# their rows is lost.
+# Many saves at once: each adds its row to saves.tsv in one write, and index.tsv is
+# rewritten one run at a time, so none of their rows is lost.
 for i in $(seq 1 40); do orig "par$i.docx"; done
 for i in $(seq 1 40); do bash "$VD" save "$dir_a" "$DOCS/par$i.docx.md" > "$WORK/par.$i" 2>/dev/null & done
 wait
@@ -857,7 +857,9 @@ printf '%s\n' "$gone" > "$STALE/pid"
 is "a lock whose save is gone is taken over" "$(bash "$VD" save "$dir_a" "$DOCS/stale.docx.md")" "saved"
 [ ! -e "$STALE" ] && ok "and given back" || no "and given back"
 "$REALMKDIR" "$STALE"
-is "a lock still without a pid a second on (its save killed right after making it) is taken over" "$(bash "$VD" save "$dir_a" "$DOCS/stale.docx.md" --force)" "saved"
+is "a lock without a pid, just made, is another save at work: busy" "$(bash "$VD" save "$dir_a" "$DOCS/stale.docx.md" --force)" "busy"
+touch -t 202001010000 "$STALE"
+is "a lock without a pid, long untouched (its save killed right after making it) is taken over" "$(bash "$VD" save "$dir_a" "$DOCS/stale.docx.md" --force)" "saved"
 [ ! -e "$STALE" ] && ok "and given back too" || no "and given back too"
 
 # What exists is decided again right before the first write: a pictures folder that

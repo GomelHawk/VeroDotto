@@ -316,31 +316,35 @@ lock_is_dead() {
   [ "$pid" = "$again" ]
 }
 
+# A lock with no pid in it that nothing has touched for over BARE_STALE_MIN minutes: its
+# run was killed between making it and writing the pid. Age, never a count of looks: a
+# lock is without its pid for a moment each time it is taken and each time it is given
+# back, and under load a waiter can see only those moments.
+BARE_STALE_MIN=1
+lock_is_bare() { [ ! -s "$1/pid" ] && [ -n "$(find "$1" -maxdepth 0 -mmin +"$BARE_STALE_MIN" 2>/dev/null)" ]; }
+
 # Take the lock LOCK (a folder: mkdir is atomic) for this run, writing its pid in it right
-# after. One whose run is gone (lock_is_dead), or still without a pid 1 s on (its run
-# was killed between the two), is taken over. A held one is waited for TRIES times 0.1 s;
-# 0 answers at once. Fails when it stays taken.
+# after. One whose run is gone (lock_is_dead) or that was left without a pid (lock_is_bare)
+# is taken over. A held one is waited for TRIES times 0.1 s; 0 answers at once. Fails when
+# it stays taken.
 lock_take() {
-  local lock="$1" tries="$2" i=0 bare=0
+  local lock="$1" tries="$2" i=0
   while :; do
     if mkdir "$lock" 2>/dev/null; then
       printf '%s\n' "$$" > "$lock/pid"
       return 0
     fi
-    if [ -s "$lock/pid" ]; then bare=0; else bare=$((bare + 1)); fi
-    if [ -d "$lock" ] && [ ! -L "$lock" ] && { [ "$bare" -gt 10 ] || { [ "$bare" -eq 0 ] && lock_is_dead "$lock"; }; }; then
-      rm -f "$lock/pid" "$lock"/sha.*; rmdir "$lock" 2>/dev/null && { bare=0; continue; }
+    if [ -d "$lock" ] && [ ! -L "$lock" ] && { lock_is_dead "$lock" || lock_is_bare "$lock"; }; then
+      rm -f "$lock/pid" "$lock"/sha.*; rmdir "$lock" 2>/dev/null && continue
     fi
-    # a lock without its pid yet is waited for, whatever TRIES
-    if [ "$bare" -gt 0 ] && [ "$bare" -le 10 ]; then sleep 0.1; continue; fi
     [ "$i" -lt "$tries" ] || return 1
     sleep 0.1; i=$((i + 1))
   done
 }
 lock_drop() { rm -f "$1/pid" "$1"/sha.*; rmdir "$1" 2>/dev/null; return 0; }
 
-# index.tsv and saves.tsv are rewritten whole (read, change, rename): one run at a time,
-# or a row another run added meanwhile is lost. A lock held longer than 30 s is ignored.
+# index.tsv is rewritten whole (read, change, rename): one run at a time, or a count
+# another run added meanwhile is lost. A lock held longer than 30 s is ignored.
 TSV_LOCK_TRIES=300
 tsv_lock() { lock_take "$DIR/tsv.lock" "$TSV_LOCK_TRIES" && TSV_LOCKED=1; return 0; }
 tsv_unlock() { [ -z "${TSV_LOCKED:-}" ] || lock_drop "$DIR/tsv.lock"; TSV_LOCKED=""; }
@@ -943,16 +947,14 @@ relink() {
 
 # saves.tsv: a copy VeroDotto saved, and the checksum of the original its conversion was
 # made from, so "the original changed" means its content changed - not a touch or a save
-# without edits. A path a row cannot hold is not recorded.
+# without edits. A path a row cannot hold is not recorded. Each save adds one row, in
+# one write, so saves at once lose none; the last row of a copy is the one that counts
+# (cmd_sibling).
 record_save() {
-  local dest sha="$2" tmp="$DIR/saves.tsv.$$"
+  local dest sha="$2"
   capture dest posix_abs "$1" || return 0
   [ -n "$sha" ] && is_row_safe "$dest" || return 0
-  tsv_lock
-  touch "$DIR/saves.tsv"
-  VD_D="$dest" awk -F'\t' '$1 != ENVIRON["VD_D"]' "$DIR/saves.tsv" > "$tmp" && printf '%s\t%s\n' "$dest" "$sha" >> "$tmp" \
-    && mv -f "$tmp" "$DIR/saves.tsv"
-  tsv_unlock
+  printf '%s\t%s\n' "$dest" "$sha" >> "$DIR/saves.tsv"
 }
 
 # Whether the copy beside ORIGINAL (ORIGINAL.md) still matches it: fresh, stale, or
