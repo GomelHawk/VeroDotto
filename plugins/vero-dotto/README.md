@@ -17,6 +17,12 @@ VeroDotto turns such a file into clean, plain text once, hands that text to Clau
 shows you how much it saved. There is nothing to learn: mention the file as you always
 do, and VeroDotto does the rest.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/GomelHawk/VeroDotto/main/assets/promo.png"
+       alt="VeroDotto at work in Claude Code"
+       width="840">
+</p>
+
 ## What you get
 
 - **Documents Claude can actually read**: Word, Excel, PowerPoint, PDF, OpenDocument,
