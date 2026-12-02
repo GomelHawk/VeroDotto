@@ -44,9 +44,9 @@ import posixpath
 import re
 import secrets
 import sys
-import unicodedata
 import tempfile
 import threading
+import unicodedata
 import zipfile
 from importlib.metadata import version
 from pathlib import Path
@@ -200,7 +200,7 @@ def zip_member(base: str, href: str) -> str | None:
     if not href or "\\" in href or href.startswith("/") or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", href):
         return None
     name = posixpath.normpath(posixpath.join(base, href))
-    if name == ".." or name.startswith("../") or name.startswith("/"):
+    if name == ".." or name.startswith(("../", "/")):
         return None
     return name
 
@@ -268,7 +268,7 @@ class Pictures:
                             data += chunk
                         if len(data) > MAX_PICTURE_BYTES:
                             reason = "size"
-        except Exception:
+        except Exception:  # noqa: BLE001
             reason = "unreadable"
         if reason is not None:
             self.left[reason] = self.left.get(reason, 0) + 1
@@ -400,7 +400,7 @@ def html_to_md(html: str, picture=None) -> tuple[str, int]:
         alt = img.get("alt") or ""
         try:
             token = picture(img.get("src") or "", alt) if picture else None
-        except Exception:
+        except Exception:  # noqa: BLE001
             token = None
         img.replace_with(f" {token} " if token else f"[image: {alt}]" if alt else "")
     md = markdownify(str(soup), heading_style="ATX", bullets="-")
@@ -418,7 +418,7 @@ def docx_md(path: Path, pictures: Pictures) -> tuple[str, list[str]]:
     def image(image):
         try:
             token = pictures.add(image.open, image.alt_text or "")
-        except Exception:
+        except Exception:  # noqa: BLE001
             pictures.failed()
             token = None
         return {"src": token or "", "alt": getattr(image, "alt_text", "") or ""}
@@ -444,14 +444,14 @@ def pptx_md(path: Path, pictures: Pictures) -> tuple[str, list[str]]:
         if isinstance(shape, Picture):
             try:
                 blob = shape.image.blob
-            except Exception:
+            except Exception:  # noqa: BLE001
                 # linked to a file outside the presentation: never opened
                 if pictures.is_on:
                     pictures.skip()
                 return []
             try:
                 return place(pictures.blob(blob, "".join(shape._element.xpath("./p:nvPicPr/p:cNvPr/@descr"))))
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pictures.failed()
                 return []
         if getattr(shape, "has_table", False):
@@ -572,7 +572,7 @@ def xlsx_pictures(path: Path, pictures: Pictures) -> list[str]:
         with zipfile.ZipFile(path) as z:
             for name in sorted(n for n in z.namelist() if re.fullmatch(r"xl/media/[^/]+", n)):
                 out += place(pictures.member(z, name))
-    except Exception:
+    except Exception:  # noqa: BLE001
         pictures.failed()
     return ["## Pictures", "", *out] if out else []
 
@@ -632,7 +632,7 @@ def odf_pictures(z: zipfile.ZipFile, images, pictures: Pictures, done: set) -> l
         done.add(id(image))
         try:
             out += place(pictures.member(z, zip_member("", image.getAttribute("href") or ""), odf_alt(image)))
-        except Exception:
+        except Exception:  # noqa: BLE001
             pictures.failed()
     return out
 
@@ -756,7 +756,7 @@ def pdf_pictures(page, pictures: Pictures) -> list[str]:
     out: list[str] = []
     try:
         images = sorted(page.images, key=lambda im: im.get("top", 0))
-    except Exception:
+    except Exception:  # noqa: BLE001
         pictures.failed()
         return out
     for im in images:
@@ -764,7 +764,7 @@ def pdf_pictures(page, pictures: Pictures) -> list[str]:
             stream = im.get("stream")
             try:
                 filters = [getattr(f, "name", f) for f, _ in stream.get_filters()]
-            except Exception:
+            except Exception:  # noqa: BLE001
                 filters = []
             if filters not in (["DCTDecode"], ["DCT"]):
                 if pictures.is_on:
@@ -772,8 +772,8 @@ def pdf_pictures(page, pictures: Pictures) -> list[str]:
                 continue
             raw = stream.get_rawdata()
             size = len(raw) if raw is not None else None
-            out += place(pictures.add(lambda: io.BytesIO(stream.get_data()), "", size))
-        except Exception:
+            out += place(pictures.add(lambda s=stream: io.BytesIO(s.get_data()), "", size))
+        except Exception:  # noqa: BLE001
             pictures.failed()
     return out
 
@@ -838,9 +838,10 @@ def epub_md(path: Path, pictures: Pictures) -> tuple[str, list[str]]:
             except KeyError:
                 continue
             # a picture is a member of this book, resolved inside it; nothing else is read
+            here = posixpath.dirname(chapter)
             md, _ = html_to_md(
                 html,
-                lambda src, alt, d=posixpath.dirname(chapter): pictures.member(z, zip_member(d, src), alt),
+                lambda src, alt, d=here: pictures.member(z, zip_member(d, src), alt),
             )
             if md.strip():
                 out += [md, ""]
