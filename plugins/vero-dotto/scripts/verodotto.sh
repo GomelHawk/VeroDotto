@@ -245,10 +245,17 @@ fetch() {
   else say "neither curl nor wget is installed"; return 1; fi
 }
 
+# Why download_uv failed, in words for the person: cmd_setup's answer carries it.
+UV_WHY=""
+
+# What to do when uv cannot be fetched or unpacked here: a uv on PATH is used as it is.
+UV_BY_HAND="install uv yourself (on Windows: winget install --id astral-sh.uv), restart Claude Code and retry"
+
 download_uv() {
   local target want url archive got tmp found
-  target="$(uv_target)" || { say "no uv build for $(uname -s) $(uname -m)"; return 1; }
-  want="$(uv_sha "$target")" || { say "no pinned checksum for $target"; return 1; }
+  target="$(uv_target)" || { UV_WHY="there is no uv build for $(uname -s) $(uname -m)"; return 1; }
+  want="$(uv_sha "$target")" || { UV_WHY="there is no pinned checksum for $target"; return 1; }
+  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || { UV_WHY="neither curl nor wget is installed"; return 1; }
   tmp="$DIR/.uv-download.$$"
   rm -rf "$tmp"; mkdir -p "$tmp" "$DIR/bin"
   case "$target" in
@@ -256,20 +263,21 @@ download_uv() {
     *) archive="uv-$target.tar.gz" ;;
   esac
   url="https://github.com/astral-sh/uv/releases/download/$UV_VERSION/$archive"
-  fetch "$url" "$tmp/$archive" || { rm -rf "$tmp"; say "could not download $url"; return 1; }
+  fetch "$url" "$tmp/$archive" || { rm -rf "$tmp"; UV_WHY="could not download uv - check the network or a proxy (HTTPS_PROXY), or $UV_BY_HAND"; return 1; }
   got="$(sha256_file "$tmp/$archive")"
   if [ "$got" != "$want" ]; then
-    rm -rf "$tmp"; say "uv download checksum mismatch: got $got, expected $want"; return 1
+    rm -rf "$tmp"; UV_WHY="the uv download has another checksum than the pinned one"; say "uv download checksum mismatch: got $got, expected $want"; return 1
   fi
   case "$archive" in
     *.zip)
+      # a Git Bash without unzip: PowerShell unpacks, handed the paths as Windows reads them
       if command -v unzip >/dev/null 2>&1; then unzip -q "$tmp/$archive" -d "$tmp/x"
-      else powershell -NoProfile -Command "Expand-Archive -Path '$tmp/$archive' -DestinationPath '$tmp/x'"
+      else powershell -NoProfile -Command "Expand-Archive -Path '$(native_path "$tmp/$archive")' -DestinationPath '$(native_path "$tmp/x")'"
       fi ;;
     *) mkdir -p "$tmp/x" && tar -xzf "$tmp/$archive" -C "$tmp/x" ;;
   esac
-  found="$(find "$tmp/x" -type f -name "$(uv_name)" | head -n 1)"
-  [ -n "$found" ] || { rm -rf "$tmp"; say "uv archive holds no $(uv_name)"; return 1; }
+  found="$(find "$tmp/x" -type f -name "$(uv_name)" 2>/dev/null | head -n 1)"
+  [ -n "$found" ] || { rm -rf "$tmp"; UV_WHY="could not unpack the uv download - $UV_BY_HAND"; return 1; }
   mv -f "$found" "$DIR/bin/$(uv_name)" && chmod +x "$DIR/bin/$(uv_name)"
   rm -rf "$tmp"
 }
@@ -353,7 +361,7 @@ cmd_setup() {
   # the prompt while setup runs.
   if [ -z "$uv" ]; then
     say "step: 1/3 downloading uv $UV_VERSION (~40 MB)"
-    download_uv || fail "could not download uv - check the network or a proxy (HTTPS_PROXY)"
+    download_uv || fail "${UV_WHY:-could not get uv}"
     uv="$DIR/bin/$(uv_name)"; src=bundled
   else
     say "step: 1/3 using uv $(uv_version_of "$uv") from PATH"

@@ -130,6 +130,8 @@ const TOAST = {
   error: 'VeroDotto could not do that.',
 }
 
+const NO_GIT_BASH = 'Git for Windows is needed here - install it from git-scm.com, then restart Claude Code'
+
 // Every press runs through here, so a failure is a toast rather than an unhandled
 // rejection.
 const pressed = ($: EngineInterface, work: () => Promise<unknown>) => () => {
@@ -297,6 +299,9 @@ async function runSetup($: EngineInterface, isAsked: boolean): Promise<string> {
     tick.cancel()
     limit.cancel()
   }
+  // Windows' own bash.exe starts WSL, which cannot open the plugin's folder: its answer
+  // names the Linux shell. Said as what the person can do about it.
+  if (/^[A-Za-z]:[\\/]/.test($.plugin.root) && /^\/bin\/(ba)?sh: /.test(failReason)) failReason = NO_GIT_BASH
   if (failReason === '') {
     await $.store.set(SETUP_FAILURES_KEY, 0)
     await patch($, { ready: 'yes', failReason: '', setupStep: '' })

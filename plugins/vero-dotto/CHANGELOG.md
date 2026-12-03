@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.1 - 2026-12-03
+
+### Fixed
+
+- **First-time setup on Windows with a Git Bash that has no `unzip`.** The downloaded
+  `uv` is unpacked by PowerShell with paths it can read; it used to fail there and say
+  `could not download uv`.
+- **A setup that fails says what failed and what to do**: a download that did not work, a
+  download that could not be unpacked, a checksum that differs - each with the way out
+  (install `uv` yourself; one that is installed is used as it is). On Windows without Git
+  for Windows the row says `Git for Windows is needed here`.
+
 ## 1.1.0 - 2026-12-02
 
 ### New

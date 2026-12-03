@@ -589,7 +589,13 @@ Bash without the note (8). The Bash nudge ships in 1.0 by the owner's decision.
 - **On Windows** Claude Code runs Git Bash; the module calls `CLAUDE_CODE_GIT_BASH_PATH`
   when set, else `bash`. The script hands paths back through `cygpath -m` (`C:/…`, which
   Read opens) and takes them in through `cygpath -u`. uv for Windows is the `.zip`
-  (`unzip`, else PowerShell's `Expand-Archive`); Windows on ARM uses the x64 build.
+  (`unzip`, else PowerShell's `Expand-Archive`, handed the paths through `native_path`:
+  a Git Bash may have no `unzip`, and PowerShell reads `/c/...` as `C:\c\...`); Windows
+  on ARM uses the x64 build. The desktop app needs no Git Bash of its own, so a Windows
+  without Git for Windows has only `bash.exe`, the WSL launcher: its answer starts with
+  `/bin/bash:`, and `runSetup()` then says `NO_GIT_BASH`. A failed `download_uv` names
+  its reason in `UV_WHY`, which is the `failed:` line the row shows, with the way out
+  (`UV_BY_HAND`: a uv on PATH is used as it is).
 - **`.gitattributes` pinning `eol=lf` is load-bearing**; the fixtures are marked `-text`
   so their bytes never change.
 - **Purge must not trust the path.** `is_cache_dir()` takes an absolute path named

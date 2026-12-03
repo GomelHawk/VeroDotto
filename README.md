@@ -342,11 +342,20 @@ counts the raw text inside it, so its number is a floor.
 - Only files Claude opens the normal way are converted; a search or a shell command sees
   the original file.
 
+## Troubleshooting
+
+| What you see | What it means |
+| :-- | :-- |
+| `setup failed: Git for Windows is needed here` | On Windows VeroDotto runs its helper in Git Bash, and the desktop app does not bring one. Install [Git for Windows](https://git-scm.com), restart Claude Code, and press **Retry**. |
+| `setup failed: could not download uv` or `could not unpack the uv download` | The automatic download of `uv` did not work on this machine. Install `uv` yourself - on Windows `winget install --id astral-sh.uv` - restart Claude Code and press **Retry**: a `uv` that is installed is used as it is. Behind a proxy, set `HTTPS_PROXY`. |
+| Grey lines `vero-dotto: its ... hook was skipped. "cc-plugin-sec-default" runs first` | Your organization's plan puts Claude Code's own security module in front of the plugins you install; it, not VeroDotto, then decides whether a file may be read. Documents are still converted. Nothing to do. |
+
 ## Requirements
 
 - Claude Code, in the terminal or the desktop app.
-- `bash`, and `curl` or `wget`. On Windows, the Git Bash that Claude Code itself uses; no
-  WSL needed.
+- `bash`, and `curl` or `wget`. On Windows that is [Git for Windows](https://git-scm.com)
+  (its Git Bash; the desktop app does not bring one, and WSL is not used). If the
+  first-time download of `uv` fails there, install `uv` yourself: see Troubleshooting.
 - About 240 MB of disk for the converters, plus the conversions (capped at 100 MB).
 
 ## Contributing

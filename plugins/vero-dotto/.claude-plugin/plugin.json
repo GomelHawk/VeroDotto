@@ -2,7 +2,7 @@
   "name": "vero-dotto",
   "displayName": "VeroDotto",
   "description": "Read true. Spend less. Claude reads your docx, pdf, spreadsheets and OpenDocument files as clean markdown - converted automatically, cached, with the token saving shown.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": {
     "name": "Dmitry Koshelenko",
     "url": "https://github.com/GomelHawk"
