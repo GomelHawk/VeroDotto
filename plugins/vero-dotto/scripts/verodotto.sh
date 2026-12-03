@@ -251,6 +251,11 @@ UV_WHY=""
 # What to do when uv cannot be fetched or unpacked here: a uv on PATH is used as it is.
 UV_BY_HAND="install uv yourself (on Windows: winget install --id astral-sh.uv), restart Claude Code and retry"
 
+# A path for PowerShell, to stand between single quotes: spelt the way Windows reads it,
+# each apostrophe of its own doubled (a user folder may be named O'Neil), so the path can
+# neither end the quotes nor add a command.
+ps_path() { native_path "$1" | sed "s/'/''/g"; }
+
 download_uv() {
   local target want url archive got tmp found
   target="$(uv_target)" || { UV_WHY="there is no uv build for $(uname -s) $(uname -m)"; return 1; }
@@ -272,7 +277,7 @@ download_uv() {
     *.zip)
       # a Git Bash without unzip: PowerShell unpacks, handed the paths as Windows reads them
       if command -v unzip >/dev/null 2>&1; then unzip -q "$tmp/$archive" -d "$tmp/x"
-      else powershell -NoProfile -Command "Expand-Archive -Path '$(native_path "$tmp/$archive")' -DestinationPath '$(native_path "$tmp/x")'"
+      else powershell -NoProfile -Command "Expand-Archive -LiteralPath '$(ps_path "$tmp/$archive")' -DestinationPath '$(ps_path "$tmp/x")'"
       fi ;;
     *) mkdir -p "$tmp/x" && tar -xzf "$tmp/$archive" -C "$tmp/x" ;;
   esac

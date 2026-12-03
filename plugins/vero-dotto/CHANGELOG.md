@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.2 - 2026-12-03
+
+### Fixed
+
+- First-time setup on Windows works when the cache folder's path holds an apostrophe (a
+  user folder such as `O'Neil`): the path handed to PowerShell for unpacking can no longer
+  end its quotes.
+
 ## 1.1.1 - 2026-12-03
 
 ### Fixed

@@ -589,7 +589,9 @@ Bash without the note (8). The Bash nudge ships in 1.0 by the owner's decision.
 - **On Windows** Claude Code runs Git Bash; the module calls `CLAUDE_CODE_GIT_BASH_PATH`
   when set, else `bash`. The script hands paths back through `cygpath -m` (`C:/…`, which
   Read opens) and takes them in through `cygpath -u`. uv for Windows is the `.zip`
-  (`unzip`, else PowerShell's `Expand-Archive`, handed the paths through `native_path`:
+  (`unzip`, else PowerShell's `Expand-Archive -LiteralPath`, handed the paths through
+  `ps_path()` - `native_path` with each apostrophe doubled, so a path cannot end the
+  single quotes it stands in:
   a Git Bash may have no `unzip`, and PowerShell reads `/c/...` as `C:\c\...`); Windows
   on ARM uses the x64 build. The desktop app needs no Git Bash of its own, so a Windows
   without Git for Windows has only `bash.exe`, the WSL launcher: its answer starts with
